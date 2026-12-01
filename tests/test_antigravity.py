@@ -198,6 +198,62 @@ class AntigravityTests(IsolatedCore):
             self.assertIn("【EverOS 检索用法】", recovered_msg)
             self.assertEqual(search_mock.call_count, 2)
 
+    def test_zero_indexed_invocation_and_changing_steps_do_not_repeat_search_within_turn(self):
+        self.write_transcripts([user_step(0, "排查重复注入")])
+        items = [{"id": "m1", "ref": "em_" + "b" * 40, "kind": "episode", "text": "历史排查记录",
+                  "date": "2026-11-30", "source": "v2/episode", "truncated": False}]
+        with patch.object(core, "search_items", return_value=items) as search_mock, \
+                patch.object(core, "profile_text", return_value="偏好简洁"):
+            self.lifecycle("SessionStart")
+            # Real Antigravity uses 0-indexed invocationNum and increments initialNumSteps after tool calls.
+            first = self.lifecycle(
+                "PreInvocation",
+                invocationNum=0,
+                initialNumSteps=1,
+                lastUserInput="<USER_REQUEST>\n排查重复注入\n</USER_REQUEST>",
+            )
+            self.assertIn("历史排查记录", first["injectSteps"][0]["ephemeralMessage"])
+            self.assertEqual(search_mock.call_count, 1)
+
+            # Successful PostToolUse with empty error/result must not queue a false error reminder or pollute clues.
+            ok_tool = self.lifecycle(
+                "PostToolUse",
+                toolCall={"name": "read_file", "args": {"Path": "/tmp/a.py"}},
+                error="",
+                result="",
+            )
+            self.assertEqual(ok_tool, {})
+
+            second = self.lifecycle(
+                "PreInvocation",
+                invocationNum=1,
+                initialNumSteps=11,
+                lastUserInput="<USER_REQUEST>\n排查重复注入\n</USER_REQUEST>",
+            )
+            self.assertEqual(second, {})
+            self.assertEqual(search_mock.call_count, 1)
+
+            third = self.lifecycle(
+                "PreInvocation",
+                invocationNum=2,
+                initialNumSteps=15,
+                lastUserInput="<USER_REQUEST>\n排查重复注入\n</USER_REQUEST>",
+            )
+            self.assertEqual(third, {})
+            self.assertEqual(search_mock.call_count, 1)
+
+            # Closing the turn on Stop allows an identical prompt on the next turn to search normally.
+            with patch.dict(os.environ, {"EVEROS_WRITE": "0"}):
+                self.lifecycle("Stop", fullyIdle=True, terminationReason="NO_TOOL_CALL")
+            next_turn = self.lifecycle(
+                "PreInvocation",
+                invocationNum=0,
+                initialNumSteps=18,
+                lastUserInput="<USER_REQUEST>\n排查重复注入\n</USER_REQUEST>",
+            )
+            self.assertEqual(search_mock.call_count, 2)
+            self.assertEqual(next_turn, {})  # Already covered for same question in this session
+
     def test_mcp_host_label_recognizes_antigravity_and_agy(self):
         self.assertEqual(mcp_server.host_label("antigravity-cli"), "antigravity")
         self.assertEqual(mcp_server.host_label("Google Antigravity"), "antigravity")

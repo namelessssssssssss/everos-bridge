@@ -107,7 +107,13 @@ class RetrievalWorkflowTests(IsolatedCore):
                    "tool_input": {"command": "update component"}}
         self.assertIn("历史决策", recall.tool_reminder(payload))
         self.assertEqual(recall.tool_reminder(payload), "")
-        payload.update(hook_event_name="PostToolUse", tool_name="Bash", tool_response={"output": "x" * 1000 + " error E_FIXTURE_42"})
+        payload.update(hook_event_name="PostToolUse", tool_name="Bash", tool_response={"error": "", "result": ""})
+        self.assertEqual(recall.tool_reminder(payload), "")
+        payload["tool_response"] = {"error": None, "is_error": False, "output": "all good"}
+        self.assertEqual(recall.tool_reminder(payload), "")
+        payload["tool_response"] = {"error": "exit status 1", "result": ""}
+        self.assertIn("失败", recall.tool_reminder(payload))
+        payload["tool_response"] = {"output": "x" * 1000 + " error E_FIXTURE_42"}
         self.assertIn("失败", recall.tool_reminder(payload))
         self.assertIn("E_FIXTURE_42", core.load_state(recall.state_path("tools"))["clues"])
         payload["tool_name"] = "mcp__everos__memory_search"

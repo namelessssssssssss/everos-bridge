@@ -158,7 +158,8 @@ def context_text(state: dict) -> str:
 
 def reset_context(state: dict) -> None:
     state.update(ids=[], coverage={}, generation=int(state.get("generation", 0)) + 1,
-                 needs_profile=True, reminder_keys=[], usage_guide_revision=None)
+                 needs_profile=True, reminder_keys=[], usage_guide_revision=None,
+                 ag_turn_open=False, last_invocation_num=None)
 
 
 def update_context(sid: str, goal: str = "", stage: str = "", clues: str = "") -> str:
@@ -173,6 +174,35 @@ def update_context(sid: str, goal: str = "", stage: str = "", clues: str = "") -
                            (state.get("coverage") or {}).values()], "coverage_level": "retrieved_candidates_not_verified", "policy": POLICY}, ensure_ascii=False)
 
 
+def _response_text(value) -> str:
+    """Extract non-empty tool output values without matching JSON key names like empty 'error'."""
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        parts = []
+        for key, item in value.items():
+            if item in (None, "", False, [], {}):
+                continue
+            if str(key).lower() == "error":
+                text = _response_text(item)
+                parts.append(f"error: {text or item}")
+            else:
+                text = _response_text(item)
+                if text:
+                    parts.append(text)
+        return "\n".join(parts)
+    if isinstance(value, (list, tuple)):
+        parts = []
+        for item in value:
+            text = _response_text(item)
+            if text:
+                parts.append(text)
+        return "\n".join(parts)
+    return str(value)
+
+
 def tool_reminder(payload: dict) -> str:
     """Cheap local prompts, once per new action/error. No network and no permission decision."""
     name = str(payload.get("tool_name") or "")
@@ -180,7 +210,7 @@ def tool_reminder(payload: dict) -> str:
         return ""
     event = payload.get("hook_event_name")
     raw = json.dumps(payload.get("tool_input") or {}, ensure_ascii=False)
-    response = json.dumps(payload.get("tool_response") or {}, ensure_ascii=False)
+    response = _response_text(payload.get("tool_response"))
     if event == "PostToolUse":
         match = re.search(r'(?i)\b(error|failed|exception|traceback)\b|失败|异常', response)
         if not match:

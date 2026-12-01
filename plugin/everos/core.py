@@ -19,6 +19,9 @@
   EVEROS_RECALL_TIMEOUT 旧版画像读取预算（秒）；不再控制提问检索
   EVEROS_AGENTIC_TIMEOUT 自动/手动 agentic 检索的总预算（秒），默认 180，包含回退
   EVEROS_RECALL_CHARS   每轮注入上限（字），默认 2000
+  EVEROS_PROFILE_CHARS  SessionStart 自动注入画像的上限（字，按整行截断），默认 2500
+  EVEROS_PROFILE_EXCLUDE_CATEGORIES SessionStart 自动注入时过滤的画像分类（逗号分隔），默认 兴趣爱好,hobbies,interests；设 none 关闭过滤
+  EVEROS_PROFILE_INCLUDE_TRAITS SessionStart 自动注入是否包含 implicit_traits（默认 0 省略，设 1 开启；memory_profile 查看始终保留全部原始条目）
   EVEROS_CASE_WAIT      写做法后等待 v2 生成做法 case 的上限（秒），默认 30；0 关闭回读
 """
 from __future__ import annotations
@@ -49,6 +52,8 @@ CST = timezone(timedelta(hours=8))
 MAX_MSG_CHARS = 20000          # full 模式及结构化记录：只截断超长粘贴
 ECO_ASSISTANT_CHARS = 1200     # eco 模式：自动采集单条助手回复首尾保留上限
 ECO_USER_CHARS = 4000          # eco 模式：自动采集单条用户原话保留上限
+PROFILE_CHARS = 2500           # SessionStart 自动注入画像默认上限（按整行截断）
+PROFILE_EXCLUDE_CATEGORIES = ("兴趣爱好", "hobbies", "interests")
 WAKEUP_FLUSH_MS = 15 * 60_000  # eco 模式：后台唤醒续写静置超过 15 分钟后由 sweep 落盘
 REMEMBER_DEDUPE_MS = 10 * 60_000  # eco 模式：同轮 memory_remember 后的自动采集去重窗口
 MAX_BODY_BYTES = 250_000       # 单次 add 请求体上限（留余量）
@@ -174,8 +179,11 @@ def cfg() -> dict:
               "EVEROS_DAILY_WRITE_BUDGET", "EVEROS_ECO_ASSISTANT_CHARS", "EVEROS_ECO_USER_CHARS",
               "EVEROS_API_VERSION", "EVEROS_READ_V1", "EVEROS_AGENT_ID", "EVEROS_MIN_SCORE",
               "EVEROS_RECALL_TIMEOUT", "EVEROS_RECALL_CHARS", "EVEROS_AGENTIC_TIMEOUT",
+              "EVEROS_PROFILE_CHARS", "EVEROS_PROFILE_EXCLUDE_CATEGORIES", "EVEROS_PROFILE_INCLUDE_TRAITS",
               "EVEROS_CASE_WAIT"):
-        if os.environ.get(k):
+        if k == "EVEROS_PROFILE_EXCLUDE_CATEGORIES" and k in os.environ:
+            out[k] = os.environ[k]
+        elif os.environ.get(k):
             out[k] = os.environ[k]
     out.setdefault("EVEROS_API_BASE", out.get("EVEROS_BASE_URL", "https://api.evermind.ai"))
     return out
@@ -508,13 +516,82 @@ def slug(text: str, limit: int = 40) -> str:
 
 # ---------- 读：画像与召回（v2 为主，过渡期合并 v1） ----------
 
-def _profile_lines(pdata: dict, with_ids: bool = False) -> list[str]:
+def _profile_excluded_categories(config: dict | None = None) -> set[str]:
+    c = cfg() if config is None else config
+    raw = c.get("EVEROS_PROFILE_EXCLUDE_CATEGORIES")
+    if raw is None:
+        return {cat.lower() for cat in PROFILE_EXCLUDE_CATEGORIES}
+    text = str(raw).strip()
+    if not text or text.lower() in ("none", "off", "-"):
+        return set()
+    return {part.strip().lower() for part in re.split(r"[,，]", text) if part.strip()}
+
+
+def _profile_include_traits(config: dict | None = None) -> bool:
+    c = cfg() if config is None else config
+    return str(c.get("EVEROS_PROFILE_INCLUDE_TRAITS", "0")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _profile_norm(text: str) -> str:
+    cleaned = re.sub(r"\b20\d{2}[-/]\d{1,2}[-/]\d{1,2}\b", "", str(text or "").lower())
+    cleaned = re.sub(r"[\s\W_]+", "", cleaned)
+    return re.sub(r"[的了与及和并将对为在中下之]", "", cleaned)
+
+
+def _profile_bigrams(norm: str) -> set[str]:
+    if len(norm) < 2:
+        return {norm} if norm else set()
+    return {norm[i:i + 2] for i in range(len(norm) - 1)}
+
+
+def _is_duplicate_profile(norm: str, bigrams: set[str], seen: list[tuple[str, set[str]]]) -> bool:
+    if not norm:
+        return True
+    for prev_norm, prev_bg in seen:
+        if norm == prev_norm:
+            return True
+        shorter, longer = (norm, prev_norm) if len(norm) <= len(prev_norm) else (prev_norm, norm)
+        if len(shorter) >= 12 and shorter in longer:
+            return True
+        if bigrams and prev_bg:
+            inter = len(bigrams & prev_bg)
+            min_len = min(len(bigrams), len(prev_bg))
+            union = len(bigrams | prev_bg)
+            if min_len >= 8 and union and (inter / union) >= 0.40:
+                return True
+            if min_len >= 10 and (inter / min_len) >= 0.45:
+                return True
+    return False
+
+
+def _profile_entries(pdata: dict, with_ids: bool = False, *,
+                     include_traits: bool = True,
+                     exclude_categories: set[str] | None = None) -> list[tuple[str, str]]:
+    excluded = exclude_categories or set()
+
     def tag(it):
         return f"（{it.get('item_id')}）" if with_ids and it.get("item_id") else ""
-    lines = [f"- {it.get('category', '')}{tag(it)}：{clip(it.get('description', ''), 220)}"
-             for it in pdata.get("explicit_info") or []]
-    lines += [f"- 特质{tag(it)}：{clip(it.get('description', ''), 160)}" for it in pdata.get("implicit_traits") or []]
-    return lines
+
+    entries = []
+    for it in pdata.get("explicit_info") or []:
+        cat = str(it.get("category") or "").strip()
+        desc = str(it.get("description") or "").strip()
+        if not desc:
+            continue
+        if excluded and cat.lower() in excluded:
+            continue
+        entries.append((f"- {cat}{tag(it)}：{clip(desc, 220)}", desc))
+    if include_traits:
+        for it in pdata.get("implicit_traits") or []:
+            desc = str(it.get("description") or "").strip()
+            if not desc:
+                continue
+            entries.append((f"- 特质{tag(it)}：{clip(desc, 160)}", desc))
+    return entries
+
+
+def _profile_lines(pdata: dict, with_ids: bool = False) -> list[str]:
+    return [line for line, _ in _profile_entries(pdata, with_ids)]
 
 
 def _read_jobs(jobs: dict, budget: float, *, operation: str | None = None) -> dict:
@@ -797,8 +874,14 @@ def raise_read_quota_if_no_success(results) -> None:
                                cached=failure.get("cached", False))
 
 
-def profile_text(limit: int = 4000, with_ids: bool = False, budget: float | None = None) -> str:
-    lines, seen = [], set()
+def profile_text(limit: int | None = None, with_ids: bool = False, budget: float | None = None) -> str:
+    c = cfg()
+    if limit is None:
+        max_chars = 4000 if with_ids else int(_num("EVEROS_PROFILE_CHARS", PROFILE_CHARS))
+    else:
+        max_chars = int(limit)
+    if max_chars <= 0:
+        return ""
     sources = []
     if version() == "v2":
         sources.append(("/api/v2/memory/get", {"memory_type": "profile", "user_id": owner()}))
@@ -806,15 +889,57 @@ def profile_text(limit: int = 4000, with_ids: bool = False, budget: float | None
         sources.append(("/api/v1/memories/get", {"filters": {"user_id": owner()}, "memory_type": "profile"}))
     results = _read_jobs({path: (path, body) for path, body in sources}, READ_TIMEOUT * 2 if budget is None else budget)
     raise_read_quota_if_no_success(results)
-    for path, _ in sources:
-        profiles = (results.get(path) or {}).get("profiles") or []
-        ids = with_ids and path.startswith("/api/v2")  # 只有 v2 的条目能编辑
-        for line in _profile_lines(profiles[0].get("profile_data") or {}, ids) if profiles else []:
-            key = line[:40]
-            if key not in seen:
-                seen.add(key)
+    lines = []
+    if with_ids:
+        # Inspection/edit mode (memory_profile): keep all editable v2 item_ids visible
+        # so duplicates or noisy categories can be cleaned via memory_fix_profile;
+        # only suppress exact cross-source v1 overlaps.
+        seen_v2_norms = set()
+        seen_v1_keys = set()
+        for path, _ in sources:
+            profiles = (results.get(path) or {}).get("profiles") or []
+            is_v2 = path.startswith("/api/v2")
+            entries = _profile_entries(profiles[0].get("profile_data") or {}, with_ids=is_v2) if profiles else []
+            for line, desc in entries:
+                norm = _profile_norm(desc)
+                if is_v2:
+                    if norm:
+                        seen_v2_norms.add(norm)
+                    lines.append(line)
+                else:
+                    if (norm and norm in seen_v2_norms) or line[:40] in seen_v1_keys:
+                        continue
+                    seen_v1_keys.add(line[:40])
+                    lines.append(line)
+    else:
+        excluded = _profile_excluded_categories(c)
+        include_traits = _profile_include_traits(c)
+        seen_profiles: list[tuple[str, set[str]]] = []
+        for path, _ in sources:
+            profiles = (results.get(path) or {}).get("profiles") or []
+            entries = _profile_entries(
+                profiles[0].get("profile_data") or {},
+                with_ids=False,
+                include_traits=include_traits,
+                exclude_categories=excluded,
+            ) if profiles else []
+            for line, desc in entries:
+                norm = _profile_norm(desc)
+                bg = _profile_bigrams(norm)
+                if _is_duplicate_profile(norm, bg, seen_profiles):
+                    continue
+                seen_profiles.append((norm, bg))
                 lines.append(line)
-    return "\n".join(lines)[:limit]
+    out, used = [], 0
+    for line in lines:
+        sep = 1 if out else 0
+        if used + sep + len(line) > max_chars:
+            if not out:
+                out.append(line[:max_chars])
+            break
+        out.append(line)
+        used += sep + len(line)
+    return "\n".join(out)
 
 
 def substantial(query: str) -> bool:
