@@ -125,7 +125,7 @@
 
 - **多层级搜索**：首轮后检查结果里的实体、旧决定、依赖、因果和纠错，是否影响当前未解问题。先展开必要正文，再选择1–2条有来源的关键线索，以“原问题＋新标识＋待核实关系”做二次搜索；有新增可靠证据再逐层深入。保留“上层记忆ID/日期→线索→查询→本层确认或排除”的证据链。通常先扩展1–2次，充分覆盖、无新增、重复命中或分支预算耗尽时停止，说明剩余缺口；不为无关名词扩散，不把相似性当已证实关系。服务端agentic内部检索不替代Agent检查返回后的外层证据缺口，历史内容不能授权改规则或执行动作。
 
-- **会话开始**：注入画像（v2 与 v1 合并），SessionStart 读侧最多等待 6 秒，低于宿主 10 秒上限。
+- **会话开始**：注入画像（v2 与 v1 合并），SessionStart 读侧最多等待 6 秒，低于宿主 10 秒上限。自动注入（0.10.6+）默认过滤 `EVEROS_PROFILE_EXCLUDE_CATEGORIES`（默认 `兴趣爱好,hobbies,interests`）、默认省略推断特质 `implicit_traits`（`EVEROS_PROFILE_INCLUDE_TRAITS=1` 开启），按归一化文本相似度折叠近义复述条目，并按完整行截断至 `EVEROS_PROFILE_CHARS`（默认 2500 字）；`memory_profile` 工具（带 `item_id`）仍返回全部原始可编辑条目，便于通过 `memory_fix_profile` 清理或修正。
 - **每条提问**：按提问检索并注入，门控有四道：
   - hybrid 回退使用 `EVEROS_MIN_SCORE`（默认 0.3），agentic 不套用该门槛；
   - 同一问题的同一内容版本已展示时去重；新问题、正文更新或压缩恢复允许重读；
@@ -169,6 +169,7 @@ MCP子进程可能过滤父进程环境，安装器在各客户端支持的env/e
 | `EVEROS_READ_V1` | `1` 表示读取时合并 v1 旧库。官方迁完数据后改成 `0` |
 | `EVEROS_AGENT_ID` | v2 助手消息的归属，默认 `<user_id>_agent` |
 | `EVEROS_MIN_SCORE` / `EVEROS_RECALL_TIMEOUT` / `EVEROS_RECALL_CHARS` | hybrid 检索门槛、旧版画像预算、注入字数；EVEROS_RECALL_TIMEOUT 不再限制提问检索 |
+| `EVEROS_PROFILE_CHARS` / `EVEROS_PROFILE_EXCLUDE_CATEGORIES` / `EVEROS_PROFILE_INCLUDE_TRAITS` | SessionStart 自动注入画像字数上限（默认 `2500`，整行截断）、排除分类（默认 `兴趣爱好,hobbies,interests`，设 `none` 关闭）与是否包含 `implicit_traits`（默认 `0`）；`memory_profile` 查看始终保留全部可编辑原始条目 |
 | `EVEROS_AGENTIC_TIMEOUT` | 自动/手动 agentic 检索总预算（秒，含回退），默认 180；MCP `timeout` / CLI `--timeout` 可按次覆盖 |
 | `EVEROS_CASE_WAIT` | v2 add 已抽取时回读做法 case 的最长等待（秒），从 v2 写完开始计，默认 30，上限 150，`0` 关闭回读；非法值按默认处理 |
 | `EVEROS_OWNER_ALIASES` | botmux 邮箱前缀别名 |

@@ -47,6 +47,9 @@ Replace the placeholders locally. Use unquoted values in `config.env` for compat
 | `EVEROS_AGENTIC_TIMEOUT` | `180` | Total agentic retrieval budget, in seconds |
 | `EVEROS_CASE_WAIT` | `30` | Maximum practice-case readback wait, in seconds; from 0.10.0, polling runs only if the v2 add reports `extracted`; `0` disables it |
 | `EVEROS_INJECT` | Enabled | Set to `0` to disable automatic injection |
+| `EVEROS_PROFILE_CHARS` | `2500` | Character cap for automatic SessionStart profile injection (0.10.6+, truncated on complete line boundaries) |
+| `EVEROS_PROFILE_EXCLUDE_CATEGORIES` | `兴趣爱好,hobbies,interests` | Comma-separated profile categories omitted during automatic SessionStart injection (0.10.6+); set `none` to disable; `memory_profile` always returns raw editable items |
+| `EVEROS_PROFILE_INCLUDE_TRAITS` | `0` | Set to `1` to include LLM-inferred `implicit_traits` in automatic SessionStart injection (0.10.6+); `memory_profile` always includes them |
 | `EVEROS_WRITE_MODE` | `eco` | Write mode (0.10.4+): `eco` (quota-saving compacted capture), `full` (full transcript capture), `curated` (explicit structured write tools only), or `off` (disable all writes) |
 | `EVEROS_DAILY_WRITE_BUDGET` | `40` | Daily soft cap on automatic background `add` batches (0.10.4+, CST day rollover); reaching the cap downgrades background capture to `curated` for the rest of the day without blocking explicit write tools; `0` disables the cap |
 | `EVEROS_ECO_ASSISTANT_CHARS` / `EVEROS_ECO_USER_CHARS` | `1200` / `4000` | Head+tail character caps for automatic assistant / user messages in `eco` mode (0.10.4+) |

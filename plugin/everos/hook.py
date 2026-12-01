@@ -370,23 +370,36 @@ def main() -> int:
                         return 0
                     pending_reminders = list(st.pop("pending_reminders", None) or [])
                     prompt = str(payload.get("prompt") or "").strip()
-                    inv_num = int(payload.get("invocationNum") or 0)
+                    inv_raw = payload.get("invocationNum")
+                    inv_num = inv_raw if isinstance(inv_raw, int) and not isinstance(inv_raw, bool) else None
                     turn_id = payload.get("turn_id")
-                    if turn_id is None and "initialNumSteps" in payload:
-                        turn_id = payload.get("initialNumSteps")
                     prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest() if prompt else ""
                     turn_key = f"{turn_id}:{prompt_hash}" if turn_id is not None else ""
+                    last_inv = st.get("last_invocation_num")
+                    same_open_turn = bool(
+                        prompt_hash
+                        and st.get("last_prompt_hash") == prompt_hash
+                        and (
+                            (st.get("ag_turn_open") and inv_num is not None
+                             and (last_inv is None or inv_num > last_inv))
+                            or (inv_num is not None and inv_num > 1)
+                        )
+                    )
                     skip_prompt = bool(
                         not prompt
                         or prompt.startswith(core._SKIP_PREFIX + ("<system-reminder>",))
-                        or (inv_num > 1 and st.get("last_prompt_hash") == prompt_hash)
+                        or same_open_turn
                         or (turn_key and st.get("last_turn_key") == turn_key)
                     )
+                    if skip_prompt and same_open_turn and inv_num is not None:
+                        st["last_invocation_num"] = inv_num
                 blocks = []
                 if not skip_prompt:
                     blocks = build_prompt_blocks(sid0, prompt)
                     with recall.locked(sid0 or "nosession") as st:
+                        st["ag_turn_open"] = True
                         st["last_prompt_hash"] = prompt_hash
+                        st["last_invocation_num"] = inv_num
                         if turn_key:
                             st["last_turn_key"] = turn_key
                 blocks.extend(pending_reminders)
@@ -433,6 +446,10 @@ def main() -> int:
             elif event == "UserPromptSubmit":
                 on_prompt(payload, kimi=kimi)
             return 0
+        if antigravity and event == "Stop" and payload.get("fullyIdle") is not False:
+            with recall.locked(sid0 or "nosession") as st:
+                st["ag_turn_open"] = False
+                st["last_invocation_num"] = None
         if (event in ("Stop", "SessionEnd", "PreCompact") and core.write_mode(c) != "off"
                 and not core.is_subagent_payload(payload)
                 and not (event == "Stop" and payload.get("fullyIdle") is False)):
