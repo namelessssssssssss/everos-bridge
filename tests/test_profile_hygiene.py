@@ -110,6 +110,27 @@ class ProfileHygieneTests(IsolatedCore):
         self.assertIn("跳过本地编译", lines[2])
         self.assertIn("按读者问题组织目录", lines[3])
 
+    def test_auto_inject_preserves_distinct_entities_values_scopes_and_negation(self):
+        self.api.return_value = _profile_response(
+            explicit_info=[
+                {"item_id": "ei_py", "category": "Preferences", "description": "Prefers Python for backend services."},
+                {"item_id": "ei_ts", "category": "Preferences", "description": "Prefers TypeScript for frontend services."},
+                {"item_id": "ei_p1", "category": "Preferences", "description": "Always uses port 8080 for local server."},
+                {"item_id": "ei_p2", "category": "Preferences", "description": "Always uses port 9090 for local server."},
+                {"item_id": "ei_allow", "category": "Preferences", "description": "Allow automatic deploys to staging."},
+                {"item_id": "ei_deny", "category": "Preferences", "description": "Do not allow automatic deploys to staging."},
+                {"item_id": "ei_zh_allow", "category": "行为习惯", "description": "允许本地执行单元测试编译。"},
+                {"item_id": "ei_zh_deny", "category": "行为习惯", "description": "禁止本地执行单元测试编译。"},
+                {"item_id": "ei_react", "category": "专业技能", "description": "前端业务模块优先使用 React 框架开发维护。"},
+                {"item_id": "ei_vue", "category": "专业技能", "description": "前端业务模块优先使用 Vue 框架开发维护。"},
+                {"item_id": "ei_q3", "category": "目标意图", "description": "Q3 目标为完成服务迁移与稳定性验收。"},
+                {"item_id": "ei_q4", "category": "目标意图", "description": "Q4 目标为完成服务迁移与稳定性验收。"},
+            ]
+        )
+        text = core.profile_text(limit=4000)
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 12, lines)
+
     def test_auto_inject_truncates_on_complete_line_boundaries(self):
         self.api.return_value = _profile_response(
             explicit_info=[
@@ -122,6 +143,25 @@ class ProfileHygieneTests(IsolatedCore):
             text = core.profile_text()
         self.assertEqual(text, "- 身份档案：第一条完整画像描述，用于验证整行保留逻辑。")
         self.assertLessEqual(len(text), 40)
+
+    def test_auto_inject_omits_oversized_first_entry_instead_of_cutting_mid_sentence(self):
+        self.api.return_value = _profile_response(
+            explicit_info=[
+                {"item_id": "ei_long", "category": "身份档案", "description": "这是一条非常长的首条画像描述" * 5},
+                {"item_id": "ei_short", "category": "偏好与厌恶", "description": "偏好简洁输出。"},
+            ]
+        )
+        with patch.dict(os.environ, {"EVEROS_PROFILE_CHARS": "30"}):
+            text = core.profile_text()
+        self.assertEqual(text, "- 偏好与厌恶：偏好简洁输出。")
+
+        self.api.return_value = _profile_response(
+            explicit_info=[
+                {"item_id": "ei_only_long", "category": "身份档案", "description": "这是一条非常长的首条画像描述" * 5},
+            ]
+        )
+        with patch.dict(os.environ, {"EVEROS_PROFILE_CHARS": "30"}):
+            self.assertEqual(core.profile_text(), "")
 
     def test_with_ids_mode_preserves_all_editable_v2_items_for_fix_profile(self):
         self.api.return_value = _profile_response(

@@ -532,34 +532,82 @@ def _profile_include_traits(config: dict | None = None) -> bool:
     return str(c.get("EVEROS_PROFILE_INCLUDE_TRAITS", "0")).strip().lower() in ("1", "true", "yes", "on")
 
 
+_PROFILE_STOP_EN = frozenset({
+    "a", "an", "the", "and", "or", "for", "with", "to", "of", "in", "on", "at",
+    "by", "from", "as", "is", "are", "be", "been", "being", "that", "this",
+    "these", "those", "it", "its", "their", "his", "her", "using", "use", "uses",
+    "prefer", "prefers", "preferred", "like", "likes", "always", "default", "when",
+})
+_PROFILE_NEG_EN = re.compile(
+    r"\b(?:no|not|never|avoid|refuse|refuses|forbid|forbids|without|disable|disabled|dont|don't|cannot|can't)\b",
+    re.I,
+)
+_PROFILE_NEG_ZH = re.compile(r"禁止|严禁|拒绝|不要|不得|不可|不能|不采用|不进行|不在|不应|勿|免|非|无")
+_PROFILE_NUM_RE = re.compile(r"\b\d+(?:\.\d+)*\b")
+_PROFILE_EN_WORD_RE = re.compile(r"[a-z][a-z0-9_-]*")
+_PROFILE_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_PROFILE_QUARTER_MAP = {"第一季度": " q1 ", "第二季度": " q2 ", "第三季度": " q3 ", "第四季度": " q4 "}
+
+
 def _profile_norm(text: str) -> str:
     cleaned = re.sub(r"\b20\d{2}[-/]\d{1,2}[-/]\d{1,2}\b", "", str(text or "").lower())
+    for zh, tag in _PROFILE_QUARTER_MAP.items():
+        cleaned = cleaned.replace(zh, tag)
     cleaned = re.sub(r"[\s\W_]+", "", cleaned)
     return re.sub(r"[的了与及和并将对为在中下之]", "", cleaned)
 
 
-def _profile_bigrams(norm: str) -> set[str]:
-    if len(norm) < 2:
-        return {norm} if norm else set()
-    return {norm[i:i + 2] for i in range(len(norm) - 1)}
+def _profile_features(text: str) -> dict:
+    low = re.sub(r"\b20\d{2}[-/]\d{1,2}[-/]\d{1,2}\b", "", str(text or "").strip().lower())
+    for zh, tag in _PROFILE_QUARTER_MAP.items():
+        low = low.replace(zh, tag)
+    neg = bool(_PROFILE_NEG_EN.search(low) or _PROFILE_NEG_ZH.search(low))
+    nums = set(_PROFILE_NUM_RE.findall(low))
+    words = {w for w in _PROFILE_EN_WORD_RE.findall(low) if len(w) >= 2 and w not in _PROFILE_STOP_EN}
+    cjk_clean = re.sub(r"[的了与及和并将对为在中下之]", "", "".join(_PROFILE_CJK_RUN_RE.findall(low)))
+    if len(cjk_clean) >= 2:
+        cjk_bg = {cjk_clean[i:i + 2] for i in range(len(cjk_clean) - 1)}
+    else:
+        cjk_bg = {cjk_clean} if cjk_clean else set()
+    norm = re.sub(r"[\s\W_]+", "", low)
+    return {"norm": norm, "tokens": cjk_bg | words | nums, "cjk_bg": cjk_bg,
+            "words": words, "nums": nums, "neg": neg}
 
 
-def _is_duplicate_profile(norm: str, bigrams: set[str], seen: list[tuple[str, set[str]]]) -> bool:
+def _is_duplicate_profile(feat: dict, seen: list[dict]) -> bool:
+    norm = feat["norm"]
     if not norm:
         return True
-    for prev_norm, prev_bg in seen:
-        if norm == prev_norm:
+    for prev in seen:
+        if norm == prev["norm"]:
             return True
-        shorter, longer = (norm, prev_norm) if len(norm) <= len(prev_norm) else (prev_norm, norm)
-        if len(shorter) >= 12 and shorter in longer:
+        if feat["neg"] != prev["neg"]:
+            continue
+        # Preserve entries carrying differing numeric values (e.g. ports, limits, timeouts).
+        if feat["nums"] and prev["nums"] and not (feat["nums"] <= prev["nums"] or prev["nums"] <= feat["nums"]):
+            continue
+        # Preserve differing ASCII/English entities and scopes (e.g. Python/backend vs TypeScript/frontend).
+        if feat["words"] and prev["words"]:
+            w_inter = len(feat["words"] & prev["words"])
+            w_min = min(len(feat["words"]), len(prev["words"]))
+            w_union = len(feat["words"] | prev["words"])
+            if not feat["cjk_bg"] and not prev["cjk_bg"]:
+                if w_min >= 4 and w_union and (w_inter / w_union) >= 0.75:
+                    return True
+                continue
+            if w_min and (w_inter / w_min) < 0.50:
+                continue
+        shorter, longer = (norm, prev["norm"]) if len(norm) <= len(prev["norm"]) else (prev["norm"], norm)
+        if len(shorter) >= 16 and shorter in longer:
             return True
-        if bigrams and prev_bg:
-            inter = len(bigrams & prev_bg)
-            min_len = min(len(bigrams), len(prev_bg))
-            union = len(bigrams | prev_bg)
-            if min_len >= 8 and union and (inter / union) >= 0.40:
+        t1, t2 = feat["tokens"], prev["tokens"]
+        if t1 and t2:
+            inter = len(t1 & t2)
+            union = len(t1 | t2)
+            min_len = min(len(t1), len(t2))
+            if min_len >= 8 and union and (inter / union) >= 0.60:
                 return True
-            if min_len >= 10 and (inter / min_len) >= 0.45:
+            if len(feat["cjk_bg"]) >= 12 and len(prev["cjk_bg"]) >= 12 and (inter / min_len) >= 0.55:
                 return True
     return False
 
@@ -914,7 +962,7 @@ def profile_text(limit: int | None = None, with_ids: bool = False, budget: float
     else:
         excluded = _profile_excluded_categories(c)
         include_traits = _profile_include_traits(c)
-        seen_profiles: list[tuple[str, set[str]]] = []
+        seen_profiles: list[dict] = []
         for path, _ in sources:
             profiles = (results.get(path) or {}).get("profiles") or []
             entries = _profile_entries(
@@ -924,19 +972,16 @@ def profile_text(limit: int | None = None, with_ids: bool = False, budget: float
                 exclude_categories=excluded,
             ) if profiles else []
             for line, desc in entries:
-                norm = _profile_norm(desc)
-                bg = _profile_bigrams(norm)
-                if _is_duplicate_profile(norm, bg, seen_profiles):
+                feat = _profile_features(desc)
+                if _is_duplicate_profile(feat, seen_profiles):
                     continue
-                seen_profiles.append((norm, bg))
+                seen_profiles.append(feat)
                 lines.append(line)
     out, used = [], 0
     for line in lines:
         sep = 1 if out else 0
         if used + sep + len(line) > max_chars:
-            if not out:
-                out.append(line[:max_chars])
-            break
+            continue
         out.append(line)
         used += sep + len(line)
     return "\n".join(out)

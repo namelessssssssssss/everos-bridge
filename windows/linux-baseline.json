@@ -19,7 +19,7 @@
     "plugin/doubao/doubao.py": "905be2efb91008147afc81b076746ebfe2580406db32269c0f936f18218ac4de",
     "plugin/doubao/mcp_call.py": "6b950e6a4edd704e08cedfd3f39ca6093e677affdb72266519db33ad13e3a552",
     "plugin/everos/cli.py": "a51c402583fc793e5477b5453cb3b560398a0bc965cff3f0a12c077f92ab5a50",
-    "plugin/everos/core.py": "4197f048ed21e5a9cf90318305b4ab4bb9d6a12f65367b703fb482b3492f7b14",
+    "plugin/everos/core.py": "f5d05de3e1df1ecb17926a7ca32f0d23f0f5c028558c87b3982b1f8fa637a2a1",
     "plugin/everos/hook.py": "c116fca52114119e58562567744fe8029a9ab55262a1e725435a5b90ec7d15c5",
     "plugin/everos/mcp_server.py": "508e191b6038fdc202960eb9d17c2edef8a5941c6fa2bfc5603f053bf170bb7f",
     "plugin/everos/recall.py": "d6e94b52e8b4218885720b245dc3749868fb6f7a4d8ca0be79e1ef4da290f574",
@@ -61,7 +61,7 @@
     "tests/test_antigravity.py": "d6fadf774996bc376e5688faebe5c4f710bdb321bc2c93ee5e154fe233b7df82",
     "tests/test_startup_guide.py": "c7d929ee9b7c3ae5ddcebbe201a31335572d54174bdb2621dd43a80364f6d6c0",
     "tests/test_write_modes.py": "00a5b8d531908ef52c3094fdbb3618c09644e2d0cdef3926e2e54a0986afaddd",
-    "tests/test_profile_hygiene.py": "660278e9336ec7513ae195d19ebee3981d20a5424c98c61513de22a9c5f7aeda"
+    "tests/test_profile_hygiene.py": "154f53c3e59bf66078a8008a7ed15835b6c6879c06880ce7ca85b0b794d7963c"
   },
   "reviewed_changes": [
     "0.10.6: add SessionStart profile hygiene (EVEROS_PROFILE_EXCLUDE_CATEGORIES default hobbies/interests filter, EVEROS_PROFILE_INCLUDE_TRAITS default 0, normalized bigram near-duplicate folding, and complete-line truncation at EVEROS_PROFILE_CHARS=2500 while preserving all editable item_ids in memory_profile); fix Antigravity 0-indexed PreInvocation same-turn duplicate search and PostToolUse empty-error false reminders; bump manifests/MCP to 0.10.6, include test_profile_hygiene.py in Windows parity, and refresh canonical fingerprints.",
