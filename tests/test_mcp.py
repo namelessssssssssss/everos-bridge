@@ -136,7 +136,7 @@ class McpTests(unittest.TestCase):
                     mock.patch.object(mcp_server.core, "search_text", return_value="search") as search:
                 response = self.call_tool("memory_search", {"query": "task", "top_k": top_k})
                 self.assertFalse(response["result"]["isError"])
-                search.assert_called_once_with("task", top_k, "all", method="agentic")
+                search.assert_called_once_with("task", top_k, "all", method="agentic", strict=True)
 
     def test_search_schema_defaults_to_agentic_with_explicit_hybrid_available(self):
         tools = self.server.respond(request("tools/list"))["result"]["tools"]
@@ -165,7 +165,7 @@ class McpTests(unittest.TestCase):
                         "method": method, "timeout": timeout})
                 self.assertFalse(response["result"]["isError"])
                 search.assert_called_once_with("historical question", 100, "practices",
-                                               method=method, budget=timeout)
+                                               method=method, strict=True, budget=timeout)
 
     def test_invalid_search_timeout_is_rejected_before_dispatch(self):
         for timeout in (0, -1, 10 ** 400, "180", None, True, False, [], {},
@@ -186,7 +186,7 @@ class McpTests(unittest.TestCase):
                             "query": "implicit historical question", "top_k": top_k,
                             "kind": kind, "method": method})
                         self.assertFalse(response["result"]["isError"])
-                        search.assert_called_once_with("implicit historical question", top_k, kind, method=method)
+                        search.assert_called_once_with("implicit historical question", top_k, kind, method=method, strict=True)
 
     def test_invalid_method_is_rejected_before_dispatch(self):
         with mock.patch.object(mcp_server.core, "search_text") as search:
@@ -222,7 +222,21 @@ class McpTests(unittest.TestCase):
             profile.assert_called_once_with(limit=8000, with_ids=True)
         with mock.patch.object(mcp_server.core, "search_text", return_value="search") as search:
             self.assertFalse(self.call_tool("memory_search", {"query": "task"})["result"]["isError"])
-            search.assert_called_once_with("task", 5, "all", method="agentic")
+            search.assert_called_once_with("task", 5, "all", method="agentic", strict=True)
+
+    def test_hybrid_distinguishes_unavailable_tracks_from_successful_empty(self):
+        for results, is_error in (({}, True), ({"v2u": {"data": {"memories": []}}}, False)):
+            with self.subTest(results=results), \
+                    mock.patch.object(mcp_server.core, "_read_jobs", return_value=results):
+                result = self.call_tool("memory_search", {
+                    "query": "EverOS MCU 配额耗尽", "kind": "episodes", "method": "hybrid"})["result"]
+            self.assertEqual(result["isError"], is_error)
+            text = result["content"][0]["text"]
+            if is_error:
+                self.assertIn("未获得任何成功轨道", text)
+                self.assertNotIn("没有相关记忆", text)
+            else:
+                self.assertEqual(text, "（没有相关记忆）")
         with mock.patch.object(mcp_server.core, "recent_text", return_value="recent") as recent:
             self.assertFalse(self.call_tool("memory_recent", {})["result"]["isError"])
             recent.assert_called_once_with(7, 20)
