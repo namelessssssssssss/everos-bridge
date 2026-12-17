@@ -282,7 +282,7 @@ class Server:
         if name == "memory_profile":
             return core.profile_text(limit=8000, with_ids=True) or "（画像为空）"
         if name == "memory_search":
-            options = {"method": args.get("method", "agentic")}
+            options = {"method": args.get("method", "agentic"), "strict": True}
             if "timeout" in args:
                 options["budget"] = args["timeout"]
             for key in ("context", "session_id"):
