@@ -281,6 +281,8 @@ class WriteModeAndNoiseFilterTests(IsolatedCore):
             self.assertEqual(self.api.call_count, 2)
 
     def test_daily_soft_budget_auto_downgrades_to_curated_resets_next_day_and_keeps_secrets_out(self):
+        self.assertEqual(quota.DEFAULT_DAILY_BUDGET, 120)
+        self.assertEqual(quota.parse_daily_budget({}), 120)
         with patch.dict(os.environ, {"EVEROS_DAILY_WRITE_BUDGET": "2"}):
             for idx in range(3):
                 tpath = self.root / f"b_{idx}.jsonl"
@@ -315,6 +317,18 @@ class WriteModeAndNoiseFilterTests(IsolatedCore):
             self.assertEqual(status_json[0]["daily_budget"]["auto_adds"], 2)
             self.assertEqual(status_json[0]["daily_budget"]["curated_writes"], 1)
             self.assertTrue(status_json[0]["daily_budget"]["downgraded"])
+
+            # Disabling (0) or raising the soft cap mid-day immediately clears downgraded status and re-enables auto capture.
+            with patch.dict(os.environ, {"EVEROS_DAILY_WRITE_BUDGET": "0"}):
+                st_zero = quota.DailyBudget(core.STATE, core.cfg()).status()
+                self.assertFalse(st_zero["enabled"])
+                self.assertFalse(st_zero["downgraded"])
+                self.assertTrue(core.allow_auto_write())
+            with patch.dict(os.environ, {"EVEROS_DAILY_WRITE_BUDGET": "10"}):
+                st_raised = quota.DailyBudget(core.STATE, core.cfg()).status()
+                self.assertTrue(st_raised["enabled"])
+                self.assertFalse(st_raised["downgraded"])
+                self.assertTrue(core.allow_auto_write())
 
             self.api.return_value = {"data": {"total_count": 5}}
             report, healthy = core.doctor_result()

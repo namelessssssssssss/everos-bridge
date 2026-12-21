@@ -20,7 +20,7 @@ except ImportError:  # Generated Windows runtime supplies the same lock interfac
 
 CST = timezone(timedelta(hours=8))
 COOLDOWN = 900
-DEFAULT_DAILY_BUDGET = 40
+DEFAULT_DAILY_BUDGET = 120
 RESOURCES = ("mcu", "retrieval")
 READ_PATHS = {"/api/v2/memory/get", "/api/v2/memory/search", "/api/v2/memory/context",
               "/api/v1/memories/get", "/api/v1/memories/search"}
@@ -213,7 +213,7 @@ class Gate:
 
 
 def parse_daily_budget(config: dict, *, strict: bool = False) -> int:
-    """Parse EVEROS_DAILY_WRITE_BUDGET (0 disables soft cap; default 40 auto add batches/day)."""
+    """Parse EVEROS_DAILY_WRITE_BUDGET (0 disables soft cap; default 120 auto add batches/day)."""
     raw = config.get("EVEROS_DAILY_WRITE_BUDGET")
     if raw is None or str(raw).strip() == "":
         return DEFAULT_DAILY_BUDGET
@@ -297,6 +297,9 @@ class DailyBudget:
         with self.locked():
             data = self._load(day)
             if data["auto_adds"] < self.limit:
+                if data["downgraded"]:
+                    data["downgraded"] = False
+                    self._save(data)
                 return True, False
             newly = not data["downgraded"]
             if newly:
@@ -337,5 +340,5 @@ class DailyBudget:
             "auto_messages": data["auto_messages"],
             "auto_chars": data["auto_chars"],
             "curated_writes": data["curated_writes"],
-            "downgraded": exhausted or bool(data["downgraded"]),
+            "downgraded": exhausted,
         }

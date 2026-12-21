@@ -53,7 +53,7 @@ EVEROS_API_VERSION=v2
 | `EVEROS_PROFILE_EXCLUDE_CATEGORIES` | `兴趣爱好,hobbies,interests` | SessionStart 自动注入时过滤的画像分类，逗号分隔（0.10.6+）；设为 `none` 关闭过滤；`memory_profile` 查看始终保留全部可编辑原始条目 |
 | `EVEROS_PROFILE_INCLUDE_TRAITS` | `0` | 设为 `1` 时在 SessionStart 自动注入中包含推断特质 `implicit_traits`（0.10.6+）；`memory_profile` 始终保留 |
 | `EVEROS_WRITE_MODE` | `eco` | 写侧模式（0.10.4+）：`eco`（省额度背景脱水采集）、`full`（全量原文采集）、`curated`（仅显式结构化写工具）、`off`（关闭全部写入） |
-| `EVEROS_DAILY_WRITE_BUDGET` | `40` | 每日自动背景 `add` 批次软上限（0.10.4+，东八区自然日）；达到上限后当日自动降级为 `curated`，不影响显式写工具；`0` 不限制 |
+| `EVEROS_DAILY_WRITE_BUDGET` | `120` | 每日自动背景 `add` 批次软上限（0.10.4+，东八区自然日）；达到上限后当日自动降级为 `curated`，不影响显式写工具；`0` 不限制 |
 | `EVEROS_ECO_ASSISTANT_CHARS` / `EVEROS_ECO_USER_CHARS` | `1200` / `4000` | `eco` 模式下自动背景采集的单条助手回复 / 用户消息首尾保留字数上限（0.10.4+） |
 | `EVEROS_WRITE` | 开启 | 设置为 `0`，关闭 Bridge 的全部写入（优先等价于 `EVEROS_WRITE_MODE=off`） |
 

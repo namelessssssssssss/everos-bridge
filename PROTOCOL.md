@@ -89,7 +89,7 @@
 - 服务端明确返回 `quota_exceeded` 和已识别的 `quota_type` 时，保留白名单诊断字段（额度类型、有限数值余额），向 hook、MCP 和 CLI 说明硬配额拒绝；不把服务端自由文本、请求正文、身份或凭据写入诊断日志。
 - MCU 与检索调用额度分别熔断。状态按后端和凭据的不可逆摘要保存在本机 `state/quotas/`，同一数据根的各宿主、hook 与 MCP 进程共享；MCU 耗尽不会关闭检索。普通速率429和无法识别的错误保持原有处理方式。
 - 首次确认硬配额后暂停对应请求15分钟；并发恢复时仅允许一个带租约的探测请求，正常流量不串行化。失败保留暂停，成功才清除该次探测的熔断，迟到结果不得清除更新的拒绝。
-- 每日自动采集软预算（`EVEROS_DAILY_WRITE_BUDGET`，默认 `40` 批/日，`0` 关闭）：按后端、凭据与 `user_id` 的不可逆摘要在 `state/quotas/<digest>-daily.json`（权限 `0600`，不含明文凭据或身份，按东八区自然日切换）统计当日自动背景 `add` 批次数。达到上限后当日剩余时间自动将背景采集降级为 `curated`（写一条结构化 `write_budget_downgraded` 日志；本地记忆同步保留未同步文件的游标待次日继续），但绝不阻断 `memory_remember`、`memory_record_practice`、`memory_fix_profile` 或 `memory_flush`。`everos quota status` 与 `hook.py --doctor` 只读展示当前 `write_mode` 及当日预算用量。
+- 每日自动采集软预算（`EVEROS_DAILY_WRITE_BUDGET`，默认 `120` 批/日，`0` 关闭）：按后端、凭据与 `user_id` 的不可逆摘要在 `state/quotas/<digest>-daily.json`（权限 `0600`，不含明文凭据或身份，按东八区自然日切换）统计当日自动背景 `add` 批次数。达到上限后当日剩余时间自动将背景采集降级为 `curated`（写一条结构化 `write_budget_downgraded` 日志；本地记忆同步保留未同步文件的游标待次日继续），但绝不阻断 `memory_remember`、`memory_record_practice`、`memory_fix_profile` 或 `memory_flush`。`everos quota status` 与 `hook.py --doctor` 只读展示当前 `write_mode` 及当日预算用量。
 - `everos quota status` 只读查看本机熔断与每日写侧预算；充值/续期后可执行 `everos quota retry --resource mcu`（或 `retrieval`），允许下一次相关请求单次验证，不直接发网络请求，不表示云端额度已恢复。
 - 自动采集在源数据校验通过后、首次网络写入前保存会话定位信息；add失败不推进偏移，flush失败保留pending。保留的原文和游标可用于有界补写；普通或强制`sweep`只补旧 v1 flush 与本地记忆同步，不自动 flush v2，也不会重放所有未发送的原文。手工工具仍明确返回失败，不能把失败当作已经保存。
 - 缓存熔断造成的重复hook/MCP及内部flush错误不刷相同日志；MCP仍返回明确失败。做法聚合异常保留各版本失败来源，仅在所有尝试均为缓存拒绝且没有确认任何add时抑制日志，混合失败和部分成功继续可见。
@@ -183,7 +183,7 @@ MCP子进程可能过滤父进程环境，安装器在各客户端支持的env/e
 | `EVEROS_CASE_WAIT` | v2 add 已抽取时回读做法 case 的最长等待（秒），从 v2 写完开始计，默认 30，上限 150，`0` 关闭回读；非法值按默认处理 |
 | `EVEROS_OWNER_ALIASES` | botmux 邮箱前缀别名 |
 | `EVEROS_WRITE_MODE` | 写侧模式：`eco`（默认省额度）、`full`（全量原文）、`curated`（仅显式结构化写工具）、`off`（关闭全部写入）；非法值在安装器与 `--doctor` 明确报错 |
-| `EVEROS_DAILY_WRITE_BUDGET` | 每日自动背景 `add` 软上限（按东八区自然日计批次数），默认 `40`，`0` 不限制；超限仅将当日自动背景采集降级为 `curated`，不影响显式写工具 |
+| `EVEROS_DAILY_WRITE_BUDGET` | 每日自动背景 `add` 软上限（按东八区自然日计批次数），默认 `120`，`0` 不限制；超限仅将当日自动背景采集降级为 `curated`，不影响显式写工具 |
 | `EVEROS_ECO_ASSISTANT_CHARS` / `EVEROS_ECO_USER_CHARS` | `eco` 模式下自动采集单条助手回复 / 用户消息的首尾保留字数上限，默认 `1200` / `4000` |
 | `EVEROS_INJECT=0` / `EVEROS_WRITE=0` | 关闭读侧自动注入 / 所有写侧入库（`EVEROS_WRITE=0` 优先等价于 `EVEROS_WRITE_MODE=off`，包括 MCP、flush、画像编辑、本地记忆同步） |
 | `EVEROS_HOST` | hook 命令里显式指定宿主（如 `kimi_desktop`），桌面端 payload 没有 `client_type`，靠它区分 |

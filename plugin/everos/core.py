@@ -9,7 +9,7 @@
   EVEROS_OWNER_ALIASES  botmux <sender> 邮箱前缀命中即视为 owner，逗号分隔
   EVEROS_INJECT=0       关闭读侧注入；EVEROS_WRITE=0 关闭写侧（等价于 EVEROS_WRITE_MODE=off）
   EVEROS_WRITE_MODE     写侧模式：eco（默认省额度）| full | curated | off
-  EVEROS_DAILY_WRITE_BUDGET 每日自动采集软预算（CST 自然日自动 add 批次数，默认 40；0 关闭上限），超限自动降级 curated
+  EVEROS_DAILY_WRITE_BUDGET 每日自动采集软预算（CST 自然日自动 add 批次数，默认 120；0 关闭上限），超限自动降级 curated
   EVEROS_ECO_ASSISTANT_CHARS eco 模式单条助手回复保留字数上限（首尾保留，默认 1200）
   EVEROS_ECO_USER_CHARS      eco 模式单条用户消息保留字数上限（默认 4000）
   EVEROS_API_VERSION    v2（默认）或 v1；v1 即将退役，只为回退保留
