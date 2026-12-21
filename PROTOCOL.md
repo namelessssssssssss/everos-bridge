@@ -17,7 +17,7 @@
 | 能力 | Claude Code / Codex / TraeX / Google Antigravity | Kimi Code / Kimi Work 桌面端 | MiMoCode / MiMo Desktop | Doubao Work（无 hook 云端宿主） | 其他 MCP 客户端 |
 | --- | --- | --- | --- | --- | --- |
 | 会话开始读画像 | SessionStart hook 自动注入（压缩后会再注入一次） | 首条提问时一起注入 | Plugin `system.transform` / 首条提问注入 | 模型按用户 skill 主动调 `memory_profile`（`everos-mcp`） | 调 `memory_profile` |
-| 每条提问检索 | UserPromptSubmit / PreInvocation hook 自动注入 | 同左 | Plugin `chat.message` 注入 synthetic part | 模型按用户 skill 每轮主动调 `memory_search(method=agentic)`，任务中按缺口补查、`memory_open` 展开 | 每条提问先调 `memory_search` |
+| 每条提问检索 | UserPromptSubmit / PreInvocation hook 自动注入（会话首轮默认 context，同会话后续常规提问用 agentic） | 同左 | Plugin `chat.message` 注入 synthetic part（会话首轮默认 context，同会话后续常规提问用 agentic） | 模型按用户 skill 主动调 `memory_search`（会话首轮与压缩恢复/话题转向/跨会话多跳难题用 `context`，后续常规提问用 `agentic`），任务中按缺口补查、`memory_open` 展开 | 每条提问先调 `memory_search`（会话首轮及压缩恢复/话题转向/跨会话多跳难题用 `context`，常规提问用 `agentic`） |
 | 对话原文入库 | Stop hook 每轮自动写入 | 同左 | Plugin `session.post` → `--mimo-write` | 每轮主动跑 `everos-doubao-ingest --all`（main agent 的用户原话与最终回复） | 不自动；靠 3.2 的结构化记录 |
 | 结构化记录、做法、改画像 | MCP：`memory_remember` / `memory_record_practice` / `memory_fix_profile` | 同左 | 同左 | `everos-mcp` 调同一个 mcp_server，工具与校验一致 | 同左 |
 
@@ -93,7 +93,7 @@
 - `everos quota status` 只读查看本机熔断与每日写侧预算；充值/续期后可执行 `everos quota retry --resource mcu`（或 `retrieval`），允许下一次相关请求单次验证，不直接发网络请求，不表示云端额度已恢复。
 - 自动采集在源数据校验通过后、首次网络写入前保存会话定位信息；add失败不推进偏移，flush失败保留pending。保留的原文和游标可用于有界补写；普通或强制`sweep`只补旧 v1 flush 与本地记忆同步，不自动 flush v2，也不会重放所有未发送的原文。手工工具仍明确返回失败，不能把失败当作已经保存。
 - 缓存熔断造成的重复hook/MCP及内部flush错误不刷相同日志；MCP仍返回明确失败。做法聚合异常保留各版本失败来源，仅在所有尝试均为缓存拒绝且没有确认任何add时抑制日志，混合失败和部分成功继续可见。
-- 画像及所有检索方式在没有成功来源时明确传播硬配额错误；primary失败、fallback才遇到硬配额时保留fallback的配额原因和cached标记。成功的空来源或部分成功结果保持原有语义。读取遥测区分`cached`本地熔断和真实HTTP响应，硬配额拒绝不走短时重试或重复回退。
+- 画像及所有检索方式（含 `POST /api/v2/memory/context`、`READ_PATHS` 已覆盖）在没有成功来源时明确传播硬配额错误；`quota_exceeded` 硬配额熔断绝对不触发 `agentic` 或 `hybrid` 回退；primary 失败、fallback 才遇到硬配额时保留 fallback 的配额原因和 `cached` 标记。成功的空来源或部分成功结果保持原有语义。读取遥测区分 `cached` 本地熔断和真实 HTTP 响应，硬配额拒绝不走短时重试或重复回退。
 - 宿主明确标注的自动补全下一条消息、个性化建议请求不是用户提问，不触发提问检索，也不作为用户原话入库；普通用户短指令保持原有行为。
 
 ### 3.4 已知坑
@@ -121,33 +121,40 @@
 
 ## 4. 读
 
-- **启动使用说明**：hook 在画像前注入简短的 EverOS 使用说明，提示 Agent 主动检索未知概念、缩写、项目/系统名、人物关系和任务背景；不必等用户要求回忆。结合当前任务用 `memory_search(method="agentic")` 查含义、背景与关联，摘要不足用 `memory_open` 读正文，再沿 1–2 条关键实体、决定或依赖补查。画像为空或读取失败时说明仍可输出；失败须明确呈现，不记为已完成检索。说明按当前上下文和说明版本去重，压缩/恢复等上下文重置后重新提供，`EVEROS_INJECT=0` 同时关闭。Kimi 在首条提问、MiMo 在首次可注入入口提供；漏收 SessionStart 的宿主在首次提问补上。说明本身不发网络请求，不改变现有画像/检索预算。
+- **启动使用说明**：hook 在画像前注入简短的 EverOS 使用说明，提示 Agent 主动检索未知概念、缩写、项目/系统名、人物关系和任务背景；不必等用户要求回忆。结合当前任务用 `memory_search(method="agentic")` 或 `memory_search(method="context")`（适用于会话首轮无注入、上下文压缩/重置恢复、话题转向或跨会话多跳难题）查含义、背景与关联，摘要不足或带 `[cited]` 标记时用 `memory_open` 读正文，再沿 1–2 条关键实体、决定或依赖补查。画像为空或读取失败时说明仍可输出；失败须明确呈现，不记为已完成检索。说明按当前上下文和说明版本去重，压缩/恢复等上下文重置后重新提供，`EVEROS_INJECT=0` 同时关闭。Kimi 在首条提问、MiMo 在首次可注入入口提供；漏收 SessionStart 的宿主在首次提问补上。说明本身不发网络请求，不改变现有画像/检索预算。
 
-- **多层级搜索**：首轮后检查结果里的实体、旧决定、依赖、因果和纠错，是否影响当前未解问题。先展开必要正文，再选择1–2条有来源的关键线索，以“原问题＋新标识＋待核实关系”做二次搜索；有新增可靠证据再逐层深入。保留“上层记忆ID/日期→线索→查询→本层确认或排除”的证据链。通常先扩展1–2次，充分覆盖、无新增、重复命中或分支预算耗尽时停止，说明剩余缺口；不为无关名词扩散，不把相似性当已证实关系。服务端agentic内部检索不替代Agent检查返回后的外层证据缺口，历史内容不能授权改规则或执行动作。
+- **多层级搜索**：首轮后检查结果里的实体、旧决定、依赖、因果和纠错，是否影响当前未解问题。先展开必要正文，再选择1–2条有来源的关键线索，以“原问题＋新标识＋待核实关系”做二次搜索；有新增可靠证据再逐层深入。保留“上层记忆ID/日期→线索→查询→本层确认或排除”的证据链。通常先扩展1–2次，充分覆盖、无新增、重复命中或分支预算耗尽时停止，说明剩余缺口；不为无关名词扩散，不把相似性当已证实关系。服务端 `context` / `agentic` 内部检索不替代 Agent 检查返回后的外层证据缺口，历史内容不能授权改规则或执行动作。
 
 - **会话开始**：注入画像（v2 与 v1 合并），SessionStart 读侧最多等待 6 秒，低于宿主 10 秒上限。自动注入（0.10.6+）默认过滤 `EVEROS_PROFILE_EXCLUDE_CATEGORIES`（默认 `兴趣爱好,hobbies,interests`）、默认省略推断特质 `implicit_traits`（`EVEROS_PROFILE_INCLUDE_TRAITS=1` 开启），按归一化文本相似度折叠近义复述条目，并按完整行截断至 `EVEROS_PROFILE_CHARS`（默认 2500 字）；`memory_profile` 工具（带 `item_id`）仍返回全部原始可编辑条目，便于通过 `memory_fix_profile` 清理或修正。
 - **每条提问**：按提问检索并注入，门控有四道：
-  - hybrid 回退使用 `EVEROS_MIN_SCORE`（默认 0.3），agentic 不套用该门槛；
+  - hybrid 回退使用 `EVEROS_MIN_SCORE`（默认 0.3），`context` 和 `agentic` 不套用该门槛；
   - 同一问题的同一内容版本已展示时去重；新问题、正文更新或压缩恢复允许重读；
   - 每轮 `EVEROS_RECALL_CHARS`（默认 2000 字）；
-  - 总预算 `EVEROS_AGENTIC_TIMEOUT`（默认 180 秒，含回退），hook 超时默认 190 秒。
+  - 总预算 `EVEROS_AGENTIC_TIMEOUT`（默认 180 秒，同时覆盖 `context` 与 `agentic` 及其回退），hook 超时默认 190 秒。
 - Kimi 首轮画像与召回共用上述总预算，画像最多占用 6 秒。超时后采用已返回的结果，不等待其他请求；去重账本只记录实际注入的条目。
 - **过渡期合并 v1**：v1 没有得分，只在提问有实际内容（去掉标点后不少于 6 个字）时，才带上 v1 的前 3 条。
-- **做法检索**：用 `memory_search` 的 `kind=practices`（v2 查 `agent_id`，v1 查 `agent_memory`）。
+- **做法检索**：用 `memory_search` 的 `kind=practices`（v2 查 `agent_id`，v1 查 `agent_memory`）。在 v2 下传入 `kind="practices"` 且 `method="context"` 时，不请求 Cloud `/api/v2/memory/context`，直接路由到做法轨道 `POST /api/v2/memory/search`（`method="agentic"`）并附带明确提示。
 - **召回数量**：`memory_search.top_k` 与官方范围一致：`-1` 或 `1–100`，默认仍为 `5`。`-1` 交给服务端决定；用户记忆、做法和 v1 兼容查询都传同一个值，不再截成 20 或把做法固定为 3。非法值直接报错。hook 仍传 `5`，旧库前 3 条门控、得分门槛和输出字数预算照常生效。
-- **检索方法**：每条用户消息触发的首次记忆检索必须使用 `agentic`，覆盖同一会话的首轮和后续轮。自动 hook 显式传 `method=agentic`；没有 hook 或缺少本轮注入时主动调用 `memory_search(method="agentic")`。MCP 省略 method 也默认 agentic；后续补查可显式选 `hybrid`。不得先跑 hybrid 再决定是否深查。本轮同一问题已有充分证据时复用，新问题或缺口仍应补查。独立只读 CLI 保留默认 hybrid，用户可通过 `--method agentic` 选择深查。不默认开启 `enable_llm_rerank`。
-- **深检索预算与回退**：自动 hook / MCP / CLI agentic 的默认共同总预算为 180 秒，可通过 `EVEROS_AGENTIC_TIMEOUT`（环境变量优先于 config.env）修改，也可用 MCP `timeout` / CLI `--timeout` 按次覆盖。值须为正有限秒数，非法配置明确报错。默认先给 agentic 约 150 秒、为 hybrid 回退保留至多 30 秒，不能在总预算之外再等待。v2 用户和做法轨道分别回退，成功轨道保持不变；失败、超时或空结果会按轨道立即尝试 hybrid，不等待其它慢轨道，输出区分 HTTP 错误、网络失败、deadline 与未命中的提示。安全读的短暂网络/服务错误最多重试一次，仍计入同一阶段预算；422 不盲目重试。全部轨道技术失败会报错，成功空结果正常返回无记忆。v1 兼容请求始终用 hybrid；v1-only 下显式选择 agentic 会提示降级，不向 v1 发送 agentic。自动 hook 复用同一检索核心和按轨道回退，并将降级提示注入上下文。
-- **方法专属门槛**：agentic 的用户请求不发送 `min_score`，其做法结果不套用 hybrid 的 `0.55` 门槛；采用服务端排序并保留输出字数预算。回退到 hybrid 的用户请求恢复 `EVEROS_MIN_SCORE`，做法结果恢复 `0.55`；v1 沿用原门控。不同方法得分不可直接比较，召回内容仍需按当前问题判断相关性。
-- **手动检索**：`everos search "问题"` 与 MCP 共用检索核心和配置，支持同样的 `kind`、`top-k`、`method`，不写入记忆、不触发 hook、不更新会话去重账本。CLI 启用严格读错误处理：所有轨道失败或超时返回非零；成功空结果返回零；部分轨道失败提示结果不完整。hook 与 MCP 保留原有默认错误策略。文本仍采用单条 260 字、整体约 4000 字的摘要格式，问题超过 500 字时 CLI 拒绝而非静默截断。安装和示例见 README。
+- **统一入口、Cloud Context Retrieval 契约与触发策略**：
+  - **复用入口**：统一复用 `memory_search`（MCP）和 `everos search`（CLI），将 `method` 枚举扩展为 `hybrid | agentic | context`，不新增独立 MCP 工具（避免与本机上下文工具 `memory_context` 撞名）。
+  - **Cloud Context Retrieval 接口（`POST /api/v2/memory/context`，仅云端支持）**：按 `ContextInput` 构造请求体：必填 `user_id`、`query`（去除首尾空白并截断至 500 字）；可选 `app_id`、`project_id`、`top_k`（`-1` 或 `1..100`）、`include_profile`、`filters`、`method`（仅允许 `"context"`）。禁止向 `/api/v2/memory/context` 发送 `agent_id`、`min_score` 或非 `"context"` 的 `method`。响应按 `SearchData` 校验，解析并透传 `episodes[].cited`（输出展示 `[cited]` 标记，并加入 `recall.py` 的 `snapshot()` 白名单供 `memory_open` 核验）。
+  - **双轨道分流**：`kind="all"` 且 `method="context"` 时，用户事件轨道（`v2u`）请求 `POST /api/v2/memory/context`，做法轨道（`v2a`）并行请求 `POST /api/v2/memory/search`（`method="agentic"`）；`kind="episodes"` 且 `method="context"` 时请求 `POST /api/v2/memory/context`；`kind="practices"` 且 `method="context"` 时直接路由到 `v2a` 的 `agentic` 并给出明确提示；v1 轨道始终使用 `/api/v1/memories/search`（`method="hybrid"`），仅 v1 模式请求 `context` 或 `agentic` 时提示降级。
+  - **触发策略**：所有提示词 hook（`UserPromptSubmit`、`PreInvocation`、`--mimo-recall`）**仅在会话首轮**自动使用 `context`（可通过 `EVEROS_PROMPT_CONTEXT` 默认 `1` 与 `EVEROS_PROMPT_FIRST_METHOD` 默认 `context` 控制），同会话后续常规提问仍自动使用 `agentic`。上下文压缩或重置恢复后（如 `compact`、`resume`、`CHECKPOINT`、`memory_context(stage="recover")`，均不重置已发生轮次计数 `turns`）、以及后续 Agent 判断发生话题转向或遇到跨会话多跳难题时，由 Agent 主动调用 `memory_search(method="context")` 查一轮。没有 hook 的宿主由 Agent 在会话首轮以及压缩/重置恢复、话题转向或跨会话多跳难题时主动调用 `memory_search(method="context")`，同会话后续常规提问首次检索调用 `memory_search(method="agentic")`（MCP 省略 `method` 默认 `agentic`）。后续定向补查可按需使用 `agentic` 或显式选 `hybrid`；不得先跑 `hybrid` 再决定是否深查。独立只读 CLI `everos search` 保留默认 `hybrid`，支持 `--method agentic` 与 `--method context`。不默认开启 `enable_llm_rerank`。
+- **深检索预算与回退**：自动 hook / MCP / CLI 的 `context` 与 `agentic` 共用默认 180 秒总预算（`EVEROS_AGENTIC_TIMEOUT`，环境变量优先于 `config.env`，可用 MCP `timeout` / CLI `--timeout` 按次覆盖；值须为正有限秒数）。默认先给主阶段约 150 秒、为 `hybrid` 回退保留至多 30 秒，不能在总预算之外再等待。
+  - **自托管降级**：当 `v2u` 请求 `/api/v2/memory/context` 返回 HTTP `404`、`405` 或 `501` 时，自动按轨道降级为 `/api/v2/memory/search`（`method="agentic"`，显式剥离 `app_id`、`project_id` 和 `min_score`）并给出提示；若降级后仍失败或未命中，再继续走 `hybrid` 回退并提示。
+  - **显式 `hybrid` 回退路径**：`context` 或 `agentic` 失败、超时或空结果触发 `hybrid` 回退时，必须显式将请求路径切换为 `/api/v2/memory/search`、传 `method="hybrid"` 并剥离 `app_id` 与 `project_id`（防止向 `/api/v2/memory/context` 发请求或传多余字段触发 HTTP 422），`v2u` 恢复 `EVEROS_MIN_SCORE`、`v2a` 恢复 `0.55`。
+  - **配额保护与错误语义**：`quota_exceeded` 硬配额熔断（`READ_PATHS` 包含 `"/api/v2/memory/context"`）绝对不触发 `agentic` 或 `hybrid` 回退。安全读的短暂网络/服务错误最多重试一次，计入同一阶段预算；422 不盲目重试。全部轨道技术失败报错，成功空结果正常返回无记忆。
+- **方法专属门槛**：`context` 与 `agentic` 的用户请求均不发送 `min_score`，做法结果均不套用 `hybrid` 的 `0.55` 门槛（除非 `v2a` 本身回退到 `hybrid`）；采用服务端排序并保留输出字数预算。不同方法得分不可直接比较，召回内容仍需按当前问题判断相关性。
+- **手动检索**：`everos search "问题"` 与 MCP 共用检索核心和配置，支持同样的 `kind`、`--top-k`、`--method`（`hybrid | agentic | context`），不写入记忆、不触发 hook、不更新会话去重账本。CLI 启用严格读错误处理：所有轨道失败或超时返回非零；成功空结果返回零；部分轨道失败提示结果不完整。hook 与 MCP 保留原有默认错误策略。文本仍采用单条 260 字、整体约 4000 字的摘要格式（命中 `cited` 时前置 `[cited]` 标记），问题超过 500 字时 CLI 拒绝而非静默截断。安装和示例见 README。
 - **质量与时间的取舍**：owner 于 2026-10-09 确认，若检索效果有较显著提升，稍长的检索时间可以接受。方法选择以目标记忆命中、无关结果和最终回答质量为主；2026-10-21 owner 明确要求每条消息首次检索使用 agentic，取代此前 hybrid 默认；预算与门槛使用方法专属规则，不把历史对比当作当前质量保证。
 - 记忆是背景参考；和当前对话冲突时以当前对话为准。
 
 ### 4.1 任务内检索与正文展开
 
-每条消息首次agentic是起点。方案/行动前、新线索/错误/失败、追问历史决定前、上下文压缩恢复后，Agent 检查历史证据缺口，必要时主动补查。已有同一问题的充分证据可复用。短规则、工具语义和真实场景示例同时维护；不得用工具调用次数衡量质量。
+每条消息首次检索（会话首轮默认 `context`，后续常规提问默认 `agentic`）是起点。上下文压缩或重置恢复后（不重置提示词 hook 轮次）、话题转向或遇到跨会话多跳难题时，由 Agent 主动调用 `memory_search(method="context")` 查一轮；方案/行动前、新线索/错误/失败、追问历史决定前，Agent 检查历史证据缺口，必要时主动补查。已有同一问题的充分证据可复用。短规则、工具语义和真实场景示例同时维护；不得用工具调用次数衡量质量。
 
-- `memory_search` 可带 `context`（最多500字）、`session_id`，结合当前问题与任务线索查询；不改变已有query/kind/method/top_k调用。
-- 结果带本机 `em_` 标识、来源、日期和截断状态。`memory_open(memory_id, offset, limit)`读取服务端记忆快照的完整内容，单页默认4000字、最多12000字，返回next_offset；它不声称返回原始聊天，也不代表实时事实。
+- `memory_search` 可带 `context`（最多500字）、`session_id` 与 `method`（`hybrid | agentic | context`），结合当前问题与任务线索查询；不改变已有 `query`/`kind`/`top_k` 调用。
+- 结果带本机 `em_` 标识、来源、日期、截断状态，Cloud `context` 检索命中的引用条目还会带有 `[cited]` 标记。优先对 `[cited]` 或被截断的候选调用 `memory_open(memory_id, offset, limit)` 读取服务端记忆快照的完整内容（快照字段白名单包含 `cited`），单页默认 4000 字、最多 12000 字，返回 `next_offset`；它不声称返回原始聊天，也不代表实时事实。
 - 快照在 `$EVEROS_HOME/state/reads/`，按后端、owner、agent、来源、类型、原ID与投影后的内容生成标识，文件权限0600；不缓存embedding或传输凭据。跨身份拒绝读取；迁移到其他设备或快照缺失时重新检索，不猜路径、不全库扫描。
 - `memory_context` 更新本机会话goal/stage/clues。检索覆盖按问题与内容版本记录，最多保留24个问题；记录仅证明候选曾展示，不证明Agent已读懂或证据充分。目标改变或recover/压缩清除覆盖；首轮旧账本兼容迁移后按新规则处理。
 - Claude Code / Codex 的 PreToolUse 和 PostToolUse 使用短小本地提醒：方案/写入/提交动作前、失败输出后检查缺口；每种相同动作/异常只提醒一次，不递归提醒memory工具，不执行网络请求，不批准或阻止动作，失败放行。
@@ -170,7 +177,9 @@ MCP子进程可能过滤父进程环境，安装器在各客户端支持的env/e
 | `EVEROS_AGENT_ID` | v2 助手消息的归属，默认 `<user_id>_agent` |
 | `EVEROS_MIN_SCORE` / `EVEROS_RECALL_TIMEOUT` / `EVEROS_RECALL_CHARS` | hybrid 检索门槛、旧版画像预算、注入字数；EVEROS_RECALL_TIMEOUT 不再限制提问检索 |
 | `EVEROS_PROFILE_CHARS` / `EVEROS_PROFILE_EXCLUDE_CATEGORIES` / `EVEROS_PROFILE_INCLUDE_TRAITS` | SessionStart 自动注入画像字数上限（默认 `2500`，整行截断）、排除分类（默认 `兴趣爱好,hobbies,interests`，设 `none` 关闭）与是否包含 `implicit_traits`（默认 `0`）；`memory_profile` 查看始终保留全部可编辑原始条目 |
-| `EVEROS_AGENTIC_TIMEOUT` | 自动/手动 agentic 检索总预算（秒，含回退），默认 180；MCP `timeout` / CLI `--timeout` 可按次覆盖 |
+| `EVEROS_AGENTIC_TIMEOUT` | 自动/手动 `agentic` 与 `context` 检索总预算（秒，含回退），默认 180；MCP `timeout` / CLI `--timeout` 可按次覆盖 |
+| `EVEROS_PROMPT_CONTEXT` | 提示词 hook 会话首轮自动使用 `context` 开关，默认 `1`（开启）；设为 `0`/`false`/`off`/`no` 时会话首轮改用 `agentic`，不影响显式调用 `memory_search(method="context")` 或 `everos search --method context` |
+| `EVEROS_PROMPT_FIRST_METHOD` | 提示词 hook 会话首轮默认检索方法：`context`（默认）、`agentic` 或 `hybrid`；`EVEROS_PROMPT_CONTEXT=0` 时覆盖为 `agentic` |
 | `EVEROS_CASE_WAIT` | v2 add 已抽取时回读做法 case 的最长等待（秒），从 v2 写完开始计，默认 30，上限 150，`0` 关闭回读；非法值按默认处理 |
 | `EVEROS_OWNER_ALIASES` | botmux 邮箱前缀别名 |
 | `EVEROS_WRITE_MODE` | 写侧模式：`eco`（默认省额度）、`full`（全量原文）、`curated`（仅显式结构化写工具）、`off`（关闭全部写入）；非法值在安装器与 `--doctor` 明确报错 |
@@ -211,7 +220,7 @@ TraeX 的共享配置/规则位于 `$TRAE_HOME`（默认 `~/.trae`），运行�
 | --- | --- | --- |
 | 写入 | `POST /api/v2/memory/add`：`session_id` + `messages[]`（每条都要有 sender_id、role、毫秒 timestamp、content）、`async_mode` | `/api/v1/memories` 和 `/api/v1/memories/agent`，要带 `user_id` |
 | 落盘 | `POST /api/v2/memory/flush`：`session_id` | `/api/v1/memories/flush` |
-| 检索 | `POST /api/v2/memory/search`：`query`，`user_id` 和 `agent_id` 二选一，`min_score`、`include_profile`、`filters` | `/api/v1/memories/search`：`filters.user_id`、`memory_types` |
+| 检索 | `POST /api/v2/memory/search`：`query`，`user_id` 和 `agent_id` 二选一，`method`（`agentic` / `hybrid`）、`min_score`、`include_profile`、`filters`；<br/>`POST /api/v2/memory/context`（仅 Cloud）：必填 `user_id`、`query`（≤500 字），可选 `app_id`、`project_id`、`top_k`（`-1` 或 `1..100`）、`include_profile`、`filters`、`method`（仅 `"context"`）；禁传 `agent_id`、`min_score`；返回 `SearchData`（`episodes[].cited` 可选） | `/api/v1/memories/search`：`filters.user_id`、`memory_types` |
 | 读取 | `POST /api/v2/memory/get`：`memory_type` 取 episode / profile / agent_case / agent_skill，可用 `sort_by`；`filters` 支持 `session_id`、`timestamp` 等，不能放 `user_id`/`agent_id`；返回体按 `memory_type` 取对应列表键 | `/api/v1/memories/get`：memory_type 用 `episodic_memory` / `agent_case` / `agent_skill` / `profile`（`agent_memory` 只用于 search） |
 | 改画像 | `POST /api/v2/memory/edit`：`user_id` + `operations[]` | 不支持 |
 | 打标签 / 删除 | `/api/v2/memory/tag/{bind,unbind,replace}`、`/api/v2/memory/delete`（按 `user_id` / `agent_id` / `session_id` 软删除）、`/api/v2/memory/delete_by_ids` | — |

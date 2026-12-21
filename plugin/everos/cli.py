@@ -49,8 +49,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="事件、做法或两者（默认 all）")
     search.add_argument("--top-k", type=_top_k, default=5, metavar="N",
                         help="每类记忆的召回上限：1–100；-1 由服务端决定（默认 5）")
-    search.add_argument("--method", choices=("hybrid", "agentic"), default="hybrid",
-                        help="检索方法（默认 hybrid；agentic 默认总预算 180 秒，含回退）")
+    search.add_argument("--method", choices=("hybrid", "agentic", "context"), default="hybrid",
+                        help="检索方法（默认 hybrid；agentic 与 context 默认总预算 180 秒，含回退；"
+                             "context 调用 Cloud Context Retrieval，做法记忆直接路由 agentic）")
     search.add_argument("--timeout", type=_timeout, metavar="SECONDS",
                         help="本次检索总预算（秒，含回退），优先于 EVEROS_AGENTIC_TIMEOUT 配置")
     search.add_argument("--context", default="", help="当前任务的新线索（最多500字）")

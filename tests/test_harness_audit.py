@@ -68,3 +68,42 @@ class HarnessAuditTests(unittest.TestCase):
                 if client:
                     client.close()
                 server.shutdown();server.server_close()
+
+    def test_fixture_serves_context_endpoint_and_rejects_forbidden_context_fields(self):
+        import urllib.error
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            server = audit.ThreadingHTTPServer(('127.0.0.1', 0), audit.Fixture)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            base = f'http://127.0.0.1:{server.server_port}'
+            env = dict(os.environ, EVEROS_HOME=tmp, EVEROS_USER_ID='audit-owner',
+                       EVEROS_API_KEY='fixture-key', EVEROS_API_VERSION='v2',
+                       EVEROS_READ_V1='0', EVEROS_WRITE='0', EVEROS_API_BASE=base)
+            client = None
+            try:
+                client = audit.Client([sys.executable, str(ROOT / 'plugin/everos/mcp_server.py')], env, tmp)
+                client.call('initialize', {'protocolVersion': '2025-06-18'})
+                text = client.tool('memory_search', {'query': 'harness context', 'method': 'context'})
+                ref = re.search(r'id=(em_[a-f0-9]{40})', text).group(1)
+                opened = json.loads(client.tool('memory_open', {'memory_id': ref, 'limit': 12000}))
+                self.assertIn('HARNESS_EXPANSION_OK', opened['text'])
+
+                for bad_body in (
+                    {'user_id': 'u', 'query': 'q', 'method': 'context', 'agent_id': 'a'},
+                    {'user_id': 'u', 'query': 'q', 'method': 'context', 'min_score': 0.3},
+                    {'user_id': 'u', 'query': 'q', 'method': 'hybrid'},
+                ):
+                    req = urllib.request.Request(
+                        f'{base}/api/v2/memory/context',
+                        data=json.dumps(bad_body).encode(),
+                        headers={'Content-Type': 'application/json'},
+                        method='POST',
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as err:
+                        urllib.request.urlopen(req, timeout=2)
+                    self.assertEqual(err.exception.code, 422)
+            finally:
+                if client:
+                    client.close()
+                server.shutdown(); server.server_close()

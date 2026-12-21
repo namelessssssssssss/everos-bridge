@@ -278,6 +278,29 @@ class CliProcessTests(unittest.TestCase):
         self.assertEqual(api.requests[0]["body"]["user_id"], "cli-owner")
         self.assertEqual(api.requests[0]["authorization"], "Bearer fixture-key")
 
+    def test_context_search_routes_to_context_endpoint_and_surfaces_cited(self):
+        def context_responder(request):
+            if request["path"] == "/api/v2/memory/context":
+                return 200, {"code": 0, "data": {"episodes": [{
+                    "id": "ep-ctx", "score": 0.9, "timestamp": "2026-12-01T00:00:00Z",
+                    "summary": "Cross-session context summary", "cited": True}]}}
+            return matching_results(request)
+
+        with FakeEverOS(context_responder) as api:
+            result = self.run_cli("search", "hard multi hop question", "--method", "context",
+                                  extra_env=self.configured_env(api))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[cited] Cross-session context summary", result.stdout)
+        self.assertIn("Keep a dated journal", result.stdout)
+        by_path = {req["path"]: req["body"] for req in api.requests}
+        self.assertEqual(set(by_path), {"/api/v2/memory/context", "/api/v2/memory/search"})
+        ctx_body = by_path["/api/v2/memory/context"]
+        self.assertEqual(ctx_body["method"], "context")
+        self.assertEqual(ctx_body["user_id"], "cli-owner")
+        self.assertNotIn("agent_id", ctx_body)
+        self.assertNotIn("min_score", ctx_body)
+        self.assertEqual(by_path["/api/v2/memory/search"]["method"], "agentic")
+
 
 class CliUnitTests(unittest.TestCase):
     def setUp(self):
@@ -314,7 +337,7 @@ class CliUnitTests(unittest.TestCase):
 
     def test_cli_forwards_positive_finite_timeout_as_per_call_budget(self):
         signature = inspect.signature(self.core.search_text)
-        for method in ("hybrid", "agentic"):
+        for method in ("hybrid", "agentic", "context"):
             for value in (".25", "180", "300.5"):
                 with self.subTest(method=method, timeout=value), \
                         mock.patch.object(self.core, "ready", return_value=True), \

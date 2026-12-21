@@ -17,7 +17,9 @@
   EVEROS_AGENT_ID       v2 里助手消息的归属 agent，默认 <user_id>_agent；原 agent 名记在 sender_name
   EVEROS_MIN_SCORE      v2 检索的得分门槛，默认 0.3
   EVEROS_RECALL_TIMEOUT 旧版画像读取预算（秒）；不再控制提问检索
-  EVEROS_AGENTIC_TIMEOUT 自动/手动 agentic 检索的总预算（秒），默认 180，包含回退
+  EVEROS_AGENTIC_TIMEOUT 自动/手动深检索（agentic 与 context）的总预算（秒），默认 180，包含回退
+  EVEROS_PROMPT_CONTEXT  首轮提示词 hook 是否自动启用 context 检索（1/0 或 true/false，默认 1）
+  EVEROS_PROMPT_FIRST_METHOD 首轮提示词 hook 的检索方式（context | agentic | hybrid，默认 context）
   EVEROS_RECALL_CHARS   每轮注入上限（字），默认 2000
   EVEROS_PROFILE_CHARS  SessionStart 自动注入画像的上限（字，按整行截断），默认 2500
   EVEROS_PROFILE_EXCLUDE_CATEGORIES SessionStart 自动注入时过滤的画像分类（逗号分隔），默认 兴趣爱好,hobbies,interests；设 none 关闭过滤
@@ -179,6 +181,7 @@ def cfg() -> dict:
               "EVEROS_DAILY_WRITE_BUDGET", "EVEROS_ECO_ASSISTANT_CHARS", "EVEROS_ECO_USER_CHARS",
               "EVEROS_API_VERSION", "EVEROS_READ_V1", "EVEROS_AGENT_ID", "EVEROS_MIN_SCORE",
               "EVEROS_RECALL_TIMEOUT", "EVEROS_RECALL_CHARS", "EVEROS_AGENTIC_TIMEOUT",
+              "EVEROS_PROMPT_CONTEXT", "EVEROS_PROMPT_FIRST_METHOD",
               "EVEROS_PROFILE_CHARS", "EVEROS_PROFILE_EXCLUDE_CATEGORIES", "EVEROS_PROFILE_INCLUDE_TRAITS",
               "EVEROS_CASE_WAIT"):
         if k == "EVEROS_PROFILE_EXCLUDE_CATEGORIES" and k in os.environ:
@@ -225,6 +228,44 @@ def agentic_timeout(config: dict | None = None) -> float:
     if isinstance(value, bool) or not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("EVEROS_AGENTIC_TIMEOUT 须为正有限秒数")
     return seconds
+
+
+def _parse_prompt_context(config: dict, *, strict: bool = False) -> bool:
+    raw = config.get("EVEROS_PROMPT_CONTEXT")
+    if isinstance(raw, bool):
+        return raw
+    text = str(raw or "").strip().lower()
+    if text in ("", "1", "true", "on", "yes"):
+        return True
+    if text in ("0", "false", "off", "no"):
+        return False
+    if strict:
+        raise ValueError("EVEROS_PROMPT_CONTEXT 须为 1/0 或 true/false")
+    return True
+
+
+def _parse_prompt_first_method(config: dict, *, strict: bool = False) -> str:
+    raw = config.get("EVEROS_PROMPT_FIRST_METHOD")
+    if isinstance(raw, bool):
+        if strict:
+            raise ValueError("EVEROS_PROMPT_FIRST_METHOD 须为 context、agentic 或 hybrid")
+        return "context"
+    text = str(raw or "").strip().lower()
+    if not text:
+        return "context"
+    if text in ("context", "agentic", "hybrid"):
+        return text
+    if strict:
+        raise ValueError("EVEROS_PROMPT_FIRST_METHOD 须为 context、agentic 或 hybrid")
+    return "context"
+
+
+def prompt_first_method(config: dict | None = None, *, strict: bool = False) -> str:
+    """解析会话首轮提示词 hook 的检索方式：默认 context，可由配置覆盖或降为 agentic。"""
+    c = cfg() if config is None else config
+    ctx_enabled = _parse_prompt_context(c, strict=strict)
+    method = _parse_prompt_first_method(c, strict=strict)
+    return method if ctx_enabled else "agentic"
 
 
 def case_wait() -> float:
@@ -733,9 +774,9 @@ _READ_ERROR_TYPES = frozenset({
     "finite_number", "extra_forbidden", "json_invalid",
 })
 _READ_ERROR_PARAMS = frozenset({
-    "query", "user_id", "agent_id", "method", "top_k", "include_profile", "min_score",
-    "memory_type", "memory_types", "filters", "page_size", "page", "limit", "sort_by",
-    "sort_order", "enable_llm_rerank",
+    "query", "user_id", "agent_id", "app_id", "project_id", "method", "top_k", "include_profile",
+    "min_score", "memory_type", "memory_types", "filters", "page_size", "page", "limit",
+    "sort_by", "sort_order", "enable_llm_rerank",
 })
 _READ_ERROR_LOCATIONS = _READ_ERROR_PARAMS | {"body", "path", "header", "__root__"}
 
@@ -846,6 +887,22 @@ def failure_label(failure):
     return {"deadline": "超过检索时限", "timeout": "网络超时", "network": "网络连接失败"}.get(kind, "请求失败")
 
 
+def _search_body_from(body: dict, *, method: str, min_score: float | None = None) -> dict:
+    """Rebuild a /api/v2/memory/search body with search-allowed fields only."""
+    out = {"query": body["query"], "method": method, "top_k": body["top_k"]}
+    if "user_id" in body:
+        out["user_id"] = body["user_id"]
+    if "agent_id" in body:
+        out["agent_id"] = body["agent_id"]
+    if "include_profile" in body:
+        out["include_profile"] = body["include_profile"]
+    if body.get("filters"):
+        out["filters"] = body["filters"]
+    if min_score is not None:
+        out["min_score"] = min_score
+    return out
+
+
 def _agentic_jobs(jobs, deadline, reserve, notices, *, primary_budget, total_budget):
     """Each track can recover immediately, independently of slower siblings."""
     # Keep planned caps separate from absolute deadlines: subtracting a large
@@ -857,28 +914,66 @@ def _agentic_jobs(jobs, deadline, reserve, notices, *, primary_budget, total_bud
     labels = {"v2u": "用户记忆", "v2a": "做法记忆"}
 
     def run(name, path, body):
-        final, method, note = ReadResults(), body["method"], ""
+        primary_method = body["method"]
+        final, method, note = ReadResults(), primary_method, ""
         try:
             remaining = max(0.0, min(primary_budget, primary_deadline - time.monotonic()))
             primary = _read_jobs({name: (path, body)}, remaining, operation=operation)
             final = primary
-            hard_quota = getattr(primary, "failures", {}).get(name, {}).get("code") == "quota_exceeded"
-            if name in labels and not hard_quota and (name not in primary or not _has_search_hits(name, primary[name])):
-                reason = "未命中" if name in primary else failure_label(getattr(primary, "failures", {}).get(name, {}))
-                hybrid = dict(body, method="hybrid")
-                if name == "v2u":
-                    hybrid["min_score"] = _num("EVEROS_MIN_SCORE", .3)
-                recovered = _read_jobs({name: (path, hybrid)}, max(0.0, min(reserve, deadline - time.monotonic())), operation=operation)
-                if name in recovered:
-                    final, method = recovered, "hybrid"
-                    note = f"（{labels[name]}的 agentic {reason}，已回退 hybrid。）"
-                else:
-                    failure = getattr(recovered, "failures", {}).get(name, {"kind": "deadline"})
-                    if name not in primary and failure.get("code") == "quota_exceeded":
-                        final = recovered
-                    note = f"（{labels[name]}的 agentic {reason}，hybrid 回退{failure_label(failure)}。）"
-            elif hard_quota:
-                note = f"（{labels.get(name, name)}：{failure_label(primary.failures[name])}）"
+            primary_failure = getattr(primary, "failures", {}).get(name, {})
+            hard_quota = primary_failure.get("code") == "quota_exceeded"
+            if hard_quota:
+                note = f"（{labels.get(name, name)}：{failure_label(primary_failure)}）"
+            elif name in labels and (name not in primary or not _has_search_hits(name, primary[name])):
+                reason = "未命中" if name in primary else failure_label(primary_failure)
+                active_method = primary_method
+                need_hybrid = True
+                if (name == "v2u" and path == "/api/v2/memory/context" and name not in primary
+                        and primary_failure.get("kind") == "http" and primary_failure.get("status") in (404, 405, 501)):
+                    agentic_body = _search_body_from(body, method="agentic")
+                    downgraded = _read_jobs(
+                        {name: ("/api/v2/memory/search", agentic_body)},
+                        max(0.0, min(primary_budget, primary_deadline - time.monotonic())),
+                        operation=operation,
+                    )
+                    downgraded_failure = getattr(downgraded, "failures", {}).get(name)
+                    if downgraded_failure is None and name not in downgraded:
+                        downgraded_failure = {"kind": "deadline", "retryable": True}
+                        downgraded.failures[name] = downgraded_failure
+                    if downgraded_failure and downgraded_failure.get("code") == "quota_exceeded":
+                        final = downgraded
+                        note = f"（{labels.get(name, name)}：{failure_label(downgraded_failure)}）"
+                        need_hybrid = False
+                    elif name in downgraded and _has_search_hits(name, downgraded[name]):
+                        final, method = downgraded, "agentic"
+                        note = f"（{labels[name]}的 context 不可用（HTTP {primary_failure['status']}），已降级 agentic。）"
+                        need_hybrid = False
+                    else:
+                        final = downgraded
+                        active_method = "context"
+                        reason = (
+                            f"不可用（HTTP {primary_failure['status']}），agentic "
+                            f"{'未命中' if name in downgraded else failure_label(downgraded_failure)}"
+                        )
+                if need_hybrid:
+                    hybrid = _search_body_from(
+                        body,
+                        method="hybrid",
+                        min_score=_num("EVEROS_MIN_SCORE", .3) if name == "v2u" else None,
+                    )
+                    recovered = _read_jobs(
+                        {name: ("/api/v2/memory/search", hybrid)},
+                        max(0.0, min(reserve, deadline - time.monotonic())),
+                        operation=operation,
+                    )
+                    if name in recovered:
+                        final, method = recovered, "hybrid"
+                        note = f"（{labels[name]}的 {active_method} {reason}，已回退 hybrid。）"
+                    else:
+                        failure = getattr(recovered, "failures", {}).get(name, {"kind": "deadline"})
+                        if name not in final and failure.get("code") == "quota_exceeded":
+                            final = recovered
+                        note = f"（{labels[name]}的 {active_method} {reason}，hybrid 回退{failure_label(failure)}。）"
         except Exception as exc:
             final = ReadResults()
             final.failures[name] = read_failure(exc, body)
@@ -907,7 +1002,7 @@ def _agentic_jobs(jobs, deadline, reserve, notices, *, primary_budget, total_bud
     for name in pending:
         results.failures[name] = {"kind": "deadline", "retryable": True}
         if name in labels:
-            notices.append(f"（{labels[name]}的 agentic / hybrid 检索超过总时限。）")
+            notices.append(f"（{labels[name]}的 {jobs[name][1]['method']} / hybrid 检索超过总时限。）")
     return results, methods
 
 
@@ -1016,33 +1111,62 @@ def _has_search_hits(name: str, data: dict) -> bool:
 
 def search_items(query: str, top_k: int = 5, kind: str = "all", include_profile: bool = False,
                  budget: float | None = None, v1_episodes: int | None = None,
-                 method: str = "hybrid", notices: list[str] | None = None, strict: bool = False) -> list[dict]:
+                 method: str = "hybrid", notices: list[str] | None = None, strict: bool = False,
+                 *, app_id: str | None = None, project_id: str | None = None,
+                 filters: dict | None = None) -> list[dict]:
     """并行查 v2 用户轨道、v2 agent 轨道、v1 旧库（过渡期），按得分门槛过滤后合并去重。"""
     if type(top_k) is not int or (top_k != -1 and not 1 <= top_k <= 100):
         raise ValueError("top_k must be -1 or in 1..100")
-    if method not in ("hybrid", "agentic"):
-        raise ValueError("method must be hybrid or agentic")
-    deep = method == "agentic" and version() == "v2"
+    if method not in ("hybrid", "agentic", "context"):
+        raise ValueError("method must be hybrid, agentic, or context")
+    if type(include_profile) is not bool:
+        raise ValueError("include_profile must be bool")
+    if filters is not None and not isinstance(filters, dict):
+        raise ValueError("filters must be dict or None")
+    if app_id is not None and not isinstance(app_id, str):
+        raise ValueError("app_id must be str or None")
+    if project_id is not None and not isinstance(project_id, str):
+        raise ValueError("project_id must be str or None")
+    clean_app_id = app_id.strip() if app_id is not None else ""
+    clean_project_id = project_id.strip() if project_id is not None else ""
+    deep = method in ("agentic", "context") and version() == "v2"
     total_budget = max(0.0, (agentic_timeout() if deep else READ_TIMEOUT * 2) if budget is None else budget)
     deadline = time.monotonic() + total_budget
     if total_budget <= 0:
         return []
     notes = notices if notices is not None else []
-    if method == "agentic" and not deep:
-        notes.append("（当前使用 v1，agentic 不可用，本次按 hybrid 检索。）")
+    if method in ("agentic", "context") and not deep:
+        notes.append(f"（当前使用 v1，{method} 不可用，本次按 hybrid 检索。）")
     # Presentation truncation appends a notice. Keep the bridge's query budget
     # on the entire transmitted string, without adding display text to searches.
     q, k = str(query).strip()[:500], top_k
     jobs = {}
     if version() == "v2":
         if kind in ("all", "episodes"):
-            body = {"query": q, "user_id": owner(), "method": method, "top_k": k,
-                    "include_profile": include_profile}
-            if method == "hybrid":
-                body["min_score"] = _num("EVEROS_MIN_SCORE", 0.3)
-            jobs["v2u"] = ("/api/v2/memory/search", body)
+            if method == "context":
+                body = {"user_id": owner(), "query": q, "method": "context",
+                        "top_k": k, "include_profile": include_profile}
+                if clean_app_id:
+                    body["app_id"] = clean_app_id
+                if clean_project_id:
+                    body["project_id"] = clean_project_id
+                if filters:
+                    body["filters"] = filters
+                jobs["v2u"] = ("/api/v2/memory/context", body)
+            else:
+                body = {"query": q, "user_id": owner(), "method": method, "top_k": k,
+                        "include_profile": include_profile}
+                if filters:
+                    body["filters"] = filters
+                if method == "hybrid":
+                    body["min_score"] = _num("EVEROS_MIN_SCORE", 0.3)
+                jobs["v2u"] = ("/api/v2/memory/search", body)
         if kind in ("all", "practices"):
-            jobs["v2a"] = ("/api/v2/memory/search", {"query": q, "agent_id": agent_id(), "method": method, "top_k": k})
+            track_method = "agentic" if method == "context" else method
+            jobs["v2a"] = ("/api/v2/memory/search", {
+                "query": q, "agent_id": agent_id(), "method": track_method, "top_k": k})
+            if method == "context" and kind == "practices":
+                notes.append("（做法记忆不支持 context 检索，已直接使用 agentic 检索。）")
     if v1_episodes is None:
         v1_episodes = k
     if read_v1():
@@ -1055,11 +1179,11 @@ def search_items(query: str, top_k: int = 5, kind: str = "all", include_profile:
     if deep:
         results, methods = _agentic_jobs(jobs, deadline, reserve, notes,
                                         primary_budget=total_budget - reserve, total_budget=total_budget)
-        agent_method = methods.get("v2a", method)
+        agent_method = methods.get("v2a", jobs["v2a"][1]["method"] if "v2a" in jobs else method)
     else:
         results = _read_jobs(jobs, max(0.0, min(total_budget, deadline - time.monotonic())))
     raise_read_quota_if_no_success(results)
-    if (method == "agentic" or strict) and jobs and not results:
+    if (method in ("agentic", "context") or strict) and jobs and not results:
         raise APIResponseError("记忆检索失败或超时，未获得任何成功轨道；请重试。")
     if strict and results:
         labels = {"v2u": "用户记忆", "v2a": "做法记忆", "v1": "v1 旧库"}
@@ -1079,8 +1203,10 @@ def search_items(query: str, top_k: int = 5, kind: str = "all", include_profile:
         items.append(item)
 
     for ep in v2u.get("episodes") or []:
-        add(ep, "episode", _recall_text(ep, "summary", "subject"), "v2/episode",
-            date=str(ep.get("timestamp", ""))[:10], score=float(ep.get("score") or 0))
+        extra = {"date": str(ep.get("timestamp", ""))[:10], "score": float(ep.get("score") or 0)}
+        if ep.get("cited") is True:
+            extra["cited"] = True
+        add(ep, "episode", _recall_text(ep, "summary", "subject"), "v2/episode", **extra)
     for pr in v2u.get("profiles") or []:
         pdata = pr.get("profile_data") if isinstance(pr, dict) and "profile_data" in pr else None
         lines = _profile_lines(pdata)[:6] if pdata else [f"- {pr.get('description', '')}"]
@@ -1116,9 +1242,10 @@ def format_items_with_ids(items: list[dict], limit: int = 4000) -> tuple[str, li
     lines, shown = [], []
     for it in items:
         head = f"[{it['date']}] " if it.get("date") else label.get(it["kind"], "")
+        cited = "[cited] " if it.get("cited") is True else ""
         meta = (f" [id={it['ref']} source={it['source']} truncated={str(it['truncated']).lower()}]"
                 if it.get("ref") else "")
-        line = f"- {head}{clip(it['text'], 260)}{meta}"
+        line = f"- {head}{cited}{clip(it['text'], 260)}{meta}"
         if sum(len(x) + 1 for x in lines) + len(line) > limit:
             break
         lines.append(line)
@@ -1132,7 +1259,9 @@ def format_items(items: list[dict], limit: int = 4000) -> str:
 
 
 def search_text(query: str, top_k: int = 5, kind: str = "all", method: str = "hybrid", strict: bool = False,
-                budget: float | None = None, context: str = "", session_id: str = "") -> str:
+                budget: float | None = None, context: str = "", session_id: str = "",
+                *, app_id: str | None = None, project_id: str | None = None,
+                filters: dict | None = None) -> str:
     import recall
     if context or session_id:
         if session_id and not context:
@@ -1143,6 +1272,12 @@ def search_text(query: str, top_k: int = 5, kind: str = "all", method: str = "hy
     options = {"method": method, "notices": notices, "strict": strict}
     if budget is not None:
         options["budget"] = budget
+    if app_id is not None:
+        options["app_id"] = app_id
+    if project_id is not None:
+        options["project_id"] = project_id
+    if filters is not None:
+        options["filters"] = filters
     items = search_items(query, top_k, kind, **options)
     prefix = "\n".join(notices)
     text, shown = format_items_with_ids(items, limit=max(0, 4000 - len(prefix) - bool(prefix)))
@@ -2445,6 +2580,19 @@ def doctor_result() -> tuple[str, bool]:
         healthy = False
         daily_cap = quota.parse_daily_budget(c)
         config_errors.append(str(exc))
+    try:
+        ctx_enabled = _parse_prompt_context(c, strict=True)
+    except ValueError as exc:
+        healthy = False
+        ctx_enabled = _parse_prompt_context(c)
+        config_errors.append(str(exc))
+    try:
+        configured_first = _parse_prompt_first_method(c, strict=True)
+    except ValueError as exc:
+        healthy = False
+        configured_first = _parse_prompt_first_method(c)
+        config_errors.append(str(exc))
+    first_method = configured_first if ctx_enabled else "agentic"
     budget_note = ""
     if mode in ("eco", "full") and daily_cap > 0 and ready():
         bstat = quota.DailyBudget(STATE, c).status()
@@ -2458,7 +2606,7 @@ def doctor_result() -> tuple[str, bool]:
              "API key       " + ("已配置" if c.get("EVEROS_API_KEY") else
                                   "未配置，云端走网络密钥" if network_secret_mode() else
                                   "缺失：设置 EVEROS_API_KEY 或写入 config.env"),
-             f"读侧注入      {'关' if c.get('EVEROS_INJECT') == '0' else '开'}；写侧 {write_label}；"
+             f"读侧注入      {'关' if c.get('EVEROS_INJECT') == '0' else '开'}；首轮检索 {first_method}；写侧 {write_label}；"
              f"min_score {_num('EVEROS_MIN_SCORE', 0.3)}；每轮预算 {_num('EVEROS_RECALL_TIMEOUT', 18):.0f}s / {int(_num('EVEROS_RECALL_CHARS', 2000))} 字"]
     for err in config_errors:
         lines.append(f"配置错误      {err}")

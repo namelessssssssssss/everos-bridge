@@ -96,11 +96,17 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        if not self.path.endswith(('/search', '/get')):
+        is_context = self.path.endswith('/api/v2/memory/context')
+        if is_context:
+            if ('agent_id' in body or 'min_score' in body
+                    or ('method' in body and body['method'] != 'context')
+                    or not body.get('user_id') or not body.get('query')):
+                self.send_response(422); self.end_headers(); return
+        elif not self.path.endswith(('/search', '/get')):
             self.send_response(403); self.end_headers(); return
         row = {'id': 'fixture', 'summary': 'Harness expansion fixture. ' + 'Preview only. ' * 30,
                'episode': 'HARNESS_EXPANSION_OK', 'timestamp': '2026-01-01'}
-        data = {'episodes': [row] if body.get('user_id') and self.path.endswith('/search') else [],
+        data = {'episodes': [row] if body.get('user_id') and (is_context or self.path.endswith('/search')) else [],
                 'agent_cases': [], 'profiles': []}
         self.send_response(200); self.send_header('Content-Type', 'application/json'); self.end_headers()
         self.wfile.write(json.dumps({'data': data}).encode())

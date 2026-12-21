@@ -10,7 +10,7 @@ Doubao Work 是云端 Linux 会话：agent 运行在受控 VM 里，**不能自�
 | --- | --- | --- |
 | L1 MCP | `memory_*` 工具（含规则和按需抽取） | `bin/everos-mcp`（命令行 stdio 客户端，调未改动的 `plugin/everos/mcp_server.py`） |
 | L2 指令 | 每轮读写规则 | 用户级 skill `everos-memory`（`plugin/skills/everos-memory-doubao`） |
-| L3 提问前检索 | 画像/记忆注入 | 无 hook；由 agent 按 skill 每轮主动调 `memory_profile` / `memory_search`（每条消息首次 agentic），任务中按缺口补查并用 `memory_open` 展开 |
+| L3 提问前检索 | 画像/记忆注入 | 无 hook；由 agent 按 skill 每轮主动调 `memory_profile` / `memory_search`（会话首轮与压缩恢复/话题转向/跨会话多跳难题用 `context`，后续常规提问用 `agentic`），任务中按缺口补查并用 `memory_open` 展开 |
 | L4 回合结束采集 | 对话原文入库 | 无 hook；每轮回复前主动跑 `everos-doubao-ingest` |
 
 ## 安装
@@ -67,10 +67,11 @@ python3 -c "import time;open('$HOME/.everos/state/doubao_ingest_since','w').writ
 ```bash
 bash ~/.doubao/agent_mode/workspace/.user_skills/everos-memory/scripts/check.sh  # 环境自检
 
-# L3（由 agent 每轮主动执行；每条消息首次检索用 agentic，后台运行，预算 600 秒）
+# L3（由 agent 主动执行；会话首轮与压缩恢复/话题转向/跨会话多跳难题用 context，后续常规提问用 agentic，后台运行，预算 600 秒）
 everos-mcp memory_profile '{}'
+everos-mcp memory_search '{"query":"…","kind":"all","top_k":5,"method":"context","session_id":"dw_<会话id>"}'
 everos-mcp memory_search '{"query":"…","kind":"all","top_k":5,"method":"agentic","session_id":"dw_<会话id>"}'
-# 任务中补查 / 展开 / 阶段上下文
+# 任务中快速补查 / 展开 `[cited]` 或截断快照 / 阶段上下文
 everos-mcp memory_search '{"query":"…","context":"新线索","method":"hybrid","session_id":"dw_<会话id>"}'
 everos-mcp memory_open '{"memory_id":"em_…","offset":0,"limit":4000}'
 everos-mcp memory_context '{"session_id":"dw_<会话id>","stage":"new_evidence","clues":"…"}'
@@ -85,11 +86,7 @@ everos-doubao-ingest --current   # 只采集当前会话
 everos-doubao-ingest --current --dry-run   # 只预览将写入的消息，不调 API
 ```
 
-豆包上 agentic `memory_search` 不带 `timeout` 时，`everos-mcp` 自动补上 600 秒总预算（含回退，
-`EVEROS_DOUBAO_AGENTIC_TIMEOUT` 可改），客户端等待“预算 + 30 秒”；显式 `timeout`、hybrid 和其他工具
-不变，仍等 200 秒（`EVEROS_MCP_CLIENT_TIMEOUT` 可覆盖等待）。共享核心的 180 秒默认对有 hook 的宿主
-不变：hook 会阻塞提问，而豆包没有 hook，agent 可以把检索放到 Bash 后台，先做不依赖历史结论的
-只读工作，到定方案、写操作、追问用户或最终回复前再取结果（规则见 skill「等还是先做」）。
+豆包上 `agentic` 与 `context` 的 `memory_search` 不带 `timeout` 时，`everos-mcp`（`plugin/doubao/mcp_call.py`）均自动补上 600 秒总预算（含自托管降级与显式切换 `/api/v2/memory/search` 的 `hybrid` 回退，`EVEROS_DOUBAO_AGENTIC_TIMEOUT` 可改），客户端等待“预算 + 30 秒”（默认 630 秒）；显式 `timeout`、hybrid 和其他工具不变，仍等 200 秒（`EVEROS_MCP_CLIENT_TIMEOUT` 可覆盖等待）。对 `kind="practices"` 传 `method="context"` 时直接路由到做法轨道 `agentic` 并给出提示。共享核心的 180 秒默认对有 hook 的宿主不变：hook 会阻塞提问，而豆包没有 hook，agent 可以把检索放到 Bash 后台，先做不依赖历史结论的只读工作，到定方案、写操作、追问用户或最终回复前再取结果（规则见 skill「等还是先做」）。
 
 退出码：`0` 成功（含无新增），`1` 写入/服务失败或参数之外的错误，`2` 参数错误或超时环境变量非法。
 `EVEROS_WRITE=0` 时写工具与采集全部拒绝入库。
@@ -121,7 +118,7 @@ session_id 规则：`dw_<首日>_<首句slug>_<完整sid>`，前缀与其他宿�
 - [ ] `bash plugin/doubao/check.sh`（或 skill 内副本）各项 OK；
 - [ ] `python3 -m unittest discover -s tests -v` 全绿，含 `tests/test_doubao.py`；
 - [ ] `everos-mcp list` 包含所需 `memory_*` 工具，`memory_profile` 能返回画像；
-- [ ] `memory_search` 不带 method 时走 agentic，结果行的 `em_` 标识能被 `memory_open` 展开；
+- [ ] `memory_search` 不带 method 时走 `agentic`，支持 `method="context"`（`kind="all"` 与 `practices"` 轨道路由正确），结果行的 `[cited]` 与 `em_` 标识能被 `memory_open` 展开；
 - [ ] `everos-doubao-ingest --current --dry-run` 解析出的角色只有 user/assistant 最终回复，
       不含脚手架与 key/token；
 - [ ] 真实写入后重复执行 `--current` 的 `new_messages=0`（幂等）；

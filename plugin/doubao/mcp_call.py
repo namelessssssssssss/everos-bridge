@@ -11,7 +11,7 @@ parameter validation and write semantics are identical to hosts with native MCP 
 Credentials are read by the server from the environment / $EVEROS_HOME/config.env; this
 client never handles secrets.
 
-Timeouts: agentic memory_search without an explicit "timeout" gets the Doubao budget
+Timeouts: agentic / context memory_search without an explicit "timeout" gets the Doubao budget
 (EVEROS_DOUBAO_AGENTIC_TIMEOUT, default 600s, fallback included); the client waits budget + 30s.
 EVEROS_MCP_CLIENT_TIMEOUT, when set, overrides the client wait.
 
@@ -44,10 +44,10 @@ def _positive(name: str, raw) -> float:
 
 
 def prepare(tool: str, args: dict, env=None) -> tuple[dict, float]:
-    """Return call args with the Doubao agentic budget applied, plus the client wait."""
+    """Return call args with the Doubao agentic/context budget applied, plus the client wait."""
     env = os.environ if env is None else env
     args = dict(args)
-    if tool == "memory_search" and args.get("method", "agentic") == "agentic" and "timeout" not in args:
+    if tool == "memory_search" and args.get("method", "agentic") in ("agentic", "context") and "timeout" not in args:
         args["timeout"] = _positive("EVEROS_DOUBAO_AGENTIC_TIMEOUT",
                                     env.get("EVEROS_DOUBAO_AGENTIC_TIMEOUT") or DOUBAO_AGENTIC_BUDGET)
     if env.get("EVEROS_MCP_CLIENT_TIMEOUT"):

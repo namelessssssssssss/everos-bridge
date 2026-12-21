@@ -5,6 +5,7 @@ import http.client
 import hashlib
 import io
 import json
+import os
 import threading
 import time
 import urllib.error
@@ -287,6 +288,277 @@ class ReadResilienceTests(IsolatedCore):
             transmitted = call.args[1]["query"]
             self.assertEqual(transmitted, query[:500])
             self.assertLessEqual(len(transmitted), 500)
+
+    def test_context_input_contract_validation_and_dual_track_routing(self):
+        for bad in (
+            {"query": "q", "method": "vector"},
+            {"query": "q", "method": "context", "top_k": 0},
+            {"query": "q", "method": "context", "top_k": 101},
+            {"query": "q", "method": "context", "top_k": True},
+            {"query": "q", "method": "context", "include_profile": 1},
+            {"query": "q", "method": "context", "filters": ["bad"]},
+            {"query": "q", "method": "context", "app_id": 123},
+            {"query": "q", "method": "context", "project_id": 456},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                core.search_items(**bad)
+        self.api.assert_not_called()
+
+        for top_k in (-1, 1, 100):
+            self.api.reset_mock()
+
+            def fake_dual(path, body, timeout):
+                if path == "/api/v2/memory/context":
+                    return {"data": {"episodes": [
+                        {"id": "e1", "summary": "ctx", "timestamp": "2026-12-01", "cited": True}]}}
+                return {"data": {"agent_cases": [{"id": "c1", "task_intent": "t", "key_insight": "k"}]}}
+
+            self.api.side_effect = fake_dual
+            with self.subTest(top_k=top_k):
+                items = core.search_items(
+                    "  topic shift  ", top_k=top_k, kind="all", include_profile=True,
+                    method="context", budget=1, app_id=" app-1 ", project_id="   ",
+                    filters={"memory_types": ["episodic_memory"]},
+                )
+            self.assertTrue(any(it.get("cited") is True for it in items))
+            by_path = {call.args[0]: call.args[1] for call in self.api.call_args_list}
+            self.assertEqual(set(by_path), {"/api/v2/memory/context", "/api/v2/memory/search"})
+            ctx = by_path["/api/v2/memory/context"]
+            self.assertEqual(ctx, {
+                "user_id": "test_owner",
+                "query": "topic shift",
+                "method": "context",
+                "top_k": top_k,
+                "include_profile": True,
+                "app_id": "app-1",
+                "filters": {"memory_types": ["episodic_memory"]},
+            })
+            self.assertNotIn("agent_id", ctx)
+            self.assertNotIn("min_score", ctx)
+            self.assertNotIn("project_id", ctx)
+            v2a = by_path["/api/v2/memory/search"]
+            self.assertEqual(v2a["method"], "agentic")
+            self.assertEqual(v2a["agent_id"], "test_owner_agent")
+
+        # Empty filters dict is omitted.
+        self.api.reset_mock()
+        self.api.side_effect = None
+        self.api.return_value = episodes()
+        core.search_items("q", kind="episodes", method="context", budget=1, filters={})
+        self.assertNotIn("filters", self.api.call_args.args[1])
+
+    def test_context_practices_and_v1_routing_emit_notices(self):
+        self.api.return_value = {"data": {"agent_cases": [{"id": "c1", "task_intent": "t", "key_insight": "k"}]}}
+        notices = []
+        items = core.search_items("how we did it", kind="practices", method="context", budget=1, notices=notices)
+        self.assertEqual([it["id"] for it in items], ["c1"])
+        self.assertEqual(self.api.call_count, 1)
+        self.assertEqual(self.api.call_args.args[0], "/api/v2/memory/search")
+        self.assertEqual(self.api.call_args.args[1]["method"], "agentic")
+        self.assertTrue(any("做法记忆不支持 context 检索" in n and "agentic" in n for n in notices))
+
+        self.api.reset_mock()
+        self.api.return_value = {"data": {"episodes": [{"id": "v1-1", "summary": "legacy", "score": 0.9}]}}
+        notices = []
+        with patch.dict(os.environ, {"EVEROS_API_VERSION": "v1"}):
+            items = core.search_items("legacy q", kind="episodes", method="context", budget=1, notices=notices)
+        self.assertEqual([it["id"] for it in items], ["v1-1"])
+        self.assertEqual(self.api.call_args.args[0], "/api/v1/memories/search")
+        self.assertEqual(self.api.call_args.args[1]["method"], "hybrid")
+        self.assertTrue(any("v1" in n and "context 不可用" in n and "hybrid" in n for n in notices))
+
+    def test_context_hybrid_fallback_targets_search_and_strips_context_only_fields(self):
+        def fake(path, body, timeout):
+            if path == "/api/v2/memory/context":
+                return {"data": {"episodes": []}}
+            if path == "/api/v2/memory/search":
+                self.assertNotIn("app_id", body)
+                self.assertNotIn("project_id", body)
+                self.assertEqual(body["method"], "hybrid")
+                self.assertEqual(body["min_score"], 0.42)
+                self.assertEqual(body["include_profile"], True)
+                self.assertEqual(body["filters"], {"tag": "x"})
+                return episodes()
+            raise AssertionError(f"unexpected path {path}")
+
+        self.api.side_effect = fake
+        notices = []
+        with patch.dict(os.environ, {"EVEROS_MIN_SCORE": "0.42"}):
+            items = core.search_items(
+                "synthetic", kind="episodes", include_profile=True, method="context",
+                budget=1, notices=notices, app_id="app-1", project_id="proj-1", filters={"tag": "x"},
+            )
+        self.assertEqual([it["id"] for it in items], ["recovered"])
+        self.assertEqual([c.args[0] for c in self.api.call_args_list],
+                         ["/api/v2/memory/context", "/api/v2/memory/search"])
+        self.assertTrue(any("context" in n and "hybrid" in n for n in notices))
+
+    def test_self_hosted_404_405_501_downgrades_context_to_agentic_then_hybrid(self):
+        for status in (404, 405, 501):
+            with self.subTest(status=status):
+                self.api.reset_mock()
+
+                def fake_agentic_hit(path, body, timeout):
+                    if path == "/api/v2/memory/context":
+                        raise http_error(status)
+                    self.assertEqual(path, "/api/v2/memory/search")
+                    self.assertNotIn("app_id", body)
+                    self.assertNotIn("project_id", body)
+                    self.assertNotIn("min_score", body)
+                    return episodes("from-agentic")
+
+                self.api.side_effect = fake_agentic_hit
+                notices = []
+                items = core.search_items("synthetic", kind="episodes", method="context",
+                                          budget=1, notices=notices, app_id="app-1", project_id="proj-1")
+                self.assertEqual([it["id"] for it in items], ["from-agentic"])
+                self.assertEqual([(c.args[0], c.args[1]["method"]) for c in self.api.call_args_list],
+                                 [("/api/v2/memory/context", "context"), ("/api/v2/memory/search", "agentic")])
+                self.assertTrue(any(f"HTTP {status}" in n and "已降级 agentic" in n for n in notices))
+
+        # Downgraded agentic returns empty -> falls back to hybrid.
+        self.api.reset_mock()
+
+        def fake_empty_then_hybrid(path, body, timeout):
+            if path == "/api/v2/memory/context":
+                raise http_error(404)
+            if body["method"] == "agentic":
+                return {"data": {"episodes": []}}
+            return episodes("from-hybrid")
+
+        self.api.side_effect = fake_empty_then_hybrid
+        notices = []
+        items = core.search_items("synthetic", kind="episodes", method="context", budget=1, notices=notices)
+        self.assertEqual([it["id"] for it in items], ["from-hybrid"])
+        self.assertEqual([(c.args[0], c.args[1]["method"]) for c in self.api.call_args_list],
+                         [("/api/v2/memory/context", "context"),
+                          ("/api/v2/memory/search", "agentic"),
+                          ("/api/v2/memory/search", "hybrid")])
+        self.assertTrue(any("context" in n and "HTTP 404" in n and "agentic" in n and "hybrid" in n for n in notices))
+
+        # Downgraded agentic returns valid empty, then hybrid hits quota_exceeded -> preserve valid empty result.
+        import quota
+        self.api.reset_mock()
+
+        def fake_empty_then_quota(path, body, timeout):
+            if path == "/api/v2/memory/context":
+                raise http_error(404)
+            if body["method"] == "agentic":
+                return {"data": {"episodes": []}}
+            raise quota.QuotaError("retrieval", 0)
+
+        self.api.side_effect = fake_empty_then_quota
+        items = core.search_items("synthetic", kind="episodes", method="context", budget=1, strict=True)
+        self.assertEqual(items, [])
+
+        # Downgraded agentic fails (500), then hybrid hits quota_exceeded -> preserve quota_exceeded.
+        self.api.reset_mock()
+
+        def fake_fail_then_quota(path, body, timeout):
+            if path == "/api/v2/memory/context":
+                raise http_error(404)
+            if body["method"] == "agentic":
+                raise http_error(500)
+            raise quota.QuotaError("retrieval", 0)
+
+        self.api.side_effect = fake_fail_then_quota
+        with self.assertRaises(quota.QuotaError):
+            core.search_items("synthetic", kind="episodes", method="context", budget=1, strict=True)
+
+        # Downgraded agentic itself hits quota_exceeded -> stop without hybrid fallback.
+        self.api.reset_mock()
+
+        def fake_agentic_quota(path, body, timeout):
+            if path == "/api/v2/memory/context":
+                raise http_error(404)
+            raise quota.QuotaError("retrieval", 0)
+
+        self.api.side_effect = fake_agentic_quota
+        with self.assertRaises(quota.QuotaError):
+            core.search_items("synthetic", kind="episodes", method="context", budget=1, strict=True)
+        self.assertEqual(self.api.call_count, 2)
+
+    def test_context_quota_exceeded_circuit_breaker_never_falls_back(self):
+        from test_quota import refusal
+        import quota
+
+        self.net.side_effect = refusal("retrieval")
+        with patch.object(core, "api", self.real_api):
+            with self.assertRaises(quota.QuotaError) as first:
+                core.search_items("synthetic", kind="episodes", method="context", budget=1, strict=True)
+            self.assertFalse(first.exception.cached)
+            with self.assertRaises(quota.QuotaError) as second:
+                core.search_items("synthetic", kind="episodes", method="context", budget=1, strict=True)
+            self.assertTrue(second.exception.cached)
+        self.assertEqual(self.net.call_count, 1)
+
+    def test_cited_extraction_and_format_items_with_ids_rendering(self):
+        self.api.return_value = {"data": {"episodes": [
+            {"id": "ep-cited", "summary": "cited fact", "timestamp": "2026-12-01", "cited": True},
+            {"id": "ep-plain", "summary": "plain fact", "timestamp": "2026-12-01", "cited": False},
+        ]}}
+        items = core.search_items("q", kind="episodes", method="context", budget=1)
+        by_id = {it["id"]: it for it in items}
+        self.assertIs(by_id["ep-cited"].get("cited"), True)
+        self.assertNotIn("cited", by_id["ep-plain"])
+        rendered, shown = core.format_items_with_ids(items, limit=4000)
+        self.assertIn("[2026-12-01] [cited] cited fact", rendered)
+        self.assertIn("[2026-12-01] plain fact", rendered)
+        self.assertNotIn("[cited] plain fact", rendered)
+        self.assertEqual(len(shown), 2)
+
+        # Without date or ref, [cited] sits right after kind label and respects limit.
+        no_meta = [{"id": "x", "kind": "episode", "text": "only cited", "cited": True}]
+        rendered_no_meta, _ = core.format_items_with_ids(no_meta, limit=4000)
+        self.assertEqual(rendered_no_meta, "- [cited] only cited")
+        bounded, _ = core.format_items_with_ids(no_meta, limit=10)
+        self.assertEqual(bounded, "")
+
+    def test_context_uses_180s_budget_and_deadline_notice_reports_context_slash_hybrid(self):
+        fake_results = core.ReadResults()
+        fake_results["v2u"] = {}
+        with patch.object(core.time, "monotonic", return_value=100.0), \
+                patch.object(core, "_agentic_jobs",
+                             return_value=(fake_results, {"v2u": "context"})) as agentic_jobs:
+            core.search_items("history", kind="episodes", method="context")
+        _, deadline, reserve, _ = agentic_jobs.call_args.args
+        self.assertEqual(deadline, 280.0)
+        self.assertEqual(reserve, core.FALLBACK_TIMEOUT)
+        self.assertEqual(agentic_jobs.call_args.kwargs["total_budget"], 180.0)
+
+        release1 = threading.Event()
+        release2 = threading.Event()
+
+        def slow(path, body, timeout):
+            if body.get("agent_id"):
+                return {"data": {"agent_cases": [{"id": "fast-case", "task_intent": "t", "key_insight": "k"}]}}
+            if body.get("method") == "hybrid":
+                return episodes("from-hybrid")
+            release1.wait(1)
+            return episodes()
+
+        self.api.side_effect = slow
+        notices = []
+        try:
+            items = core.search_items("history", kind="all", method="context", budget=.3, notices=notices)
+            self.assertEqual({it["id"] for it in items}, {"from-hybrid", "fast-case"})
+            self.assertTrue(any("context 超过检索时限" in n and "已回退 hybrid" in n for n in notices), notices)
+
+            pending_notices = []
+            def blocked_read(*args, **kwargs):
+                release2.wait(1)
+                return core.ReadResults()
+
+            with patch.object(core, "_read_jobs", side_effect=blocked_read):
+                core._agentic_jobs(
+                    {"v2u": ("/api/v2/memory/context", {"query": "history", "user_id": "test_owner",
+                                                        "method": "context", "top_k": 5})},
+                    time.monotonic() + .02, .005, pending_notices, primary_budget=1.0, total_budget=1.0,
+                )
+            self.assertTrue(any("context / hybrid 检索超过总时限" in n for n in pending_notices), pending_notices)
+        finally:
+            release1.set()
+            release2.set()
 
 
 if __name__ == "__main__":

@@ -26,7 +26,7 @@ When installation/update is already authorized, continue through preflight → d
 Restore the default memory workflow according to the current host's actual capabilities. Do not describe an MCP-only or skill-based host as already running automatically:
 
 - Provide proactive-retrieval usage guidance before the profile at session start, through automatic injection or an explicit agent call as supported by the host.
-- Use agentic retrieval for the first search prompted by each user message, falling back to hybrid per source on failure or no matches. Inject automatically where supported; otherwise the agent follows its instructions to call the tool.
+- Use `context` retrieval (`POST /api/v2/memory/context`) automatically on the first prompt turn of a session and `agentic` retrieval on subsequent regular turns, falling back explicitly to `/api/v2/memory/search` with `hybrid` per source on failure or no matches (with per-track degradation on self-hosted HTTP 404/405/501 and no fallback on `quota_exceeded`). Inject automatically where supported; otherwise the agent follows its instructions to call the tool.
 - Save conversation text each turn in hosts with automatic capture. Other hosts explicitly save available content through their skill or tools.
 - Add structured records through MCP at important milestones, reporting automatic and agent-invoked capabilities separately.
 
@@ -93,9 +93,9 @@ Follow these steps in order and check each result.
 These are the defaults after setup.
 
 - **Read:**
-  - Hosts with hooks inject the profile at session start and retrieve relevant memories before each user prompt using agentic search.
-  - Without hooks, call `memory_search(method="agentic")` first for each user message and `memory_profile` at session start.
-  - Search again when a task reveals a new clue, failure, or gap in a past decision. Expand incomplete results with `memory_open`. `memory_context` retains local task clues and clears outdated coverage after compaction recovery. Existing injection covers only the question it addressed.
+  - Hosts with hooks inject the profile at session start, and prompt hooks automatically use `context` on the first prompt turn of a session and `agentic` on subsequent regular turns to retrieve relevant memories (configurable via `EVEROS_PROMPT_CONTEXT` and `EVEROS_PROMPT_FIRST_METHOD`).
+  - Without hooks, call `memory_profile` at session start, `memory_search(method="context")` on the first turn, and `memory_search(method="agentic")` first on subsequent regular turns.
+  - Call `memory_search(method="context")` proactively for one round after compaction or reset recovery, on a topic shift, or for cross-session multi-hop hard questions. Search again when a task reveals a new clue, failure, or gap in a past decision, and prioritize `memory_open` to expand `[cited]` or incomplete results. `memory_context` retains local task clues and clears outdated coverage after compaction recovery. Existing injection covers only the question it addressed.
   - If entities, past decisions, or dependencies in the first results affect an unresolved part of the task, open the relevant content and search again using the original question, new identifier, and relationship to verify. Keep the evidence chain; stop that branch when evidence is sufficient, nothing new appears, or results repeat.
   - Memory is historical context. The current conversation takes precedence when they conflict.
 - **Write:**

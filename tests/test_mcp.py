@@ -51,6 +51,7 @@ class McpTests(unittest.TestCase):
         self.assertEqual(result["capabilities"], {"tools": {"listChanged": False}})
         self.assertEqual(result["serverInfo"]["name"], "everos")
         self.assertIn("每条提问前", result["instructions"])
+        self.assertIn("memory_search(method=context)", result["instructions"])
         self.assertNotIn("时再检索", result["instructions"])
         self.assertEqual(self.server.host, "codex")
         tools = self.server.respond(request("tools/list"))["result"]["tools"]
@@ -136,7 +137,7 @@ class McpTests(unittest.TestCase):
                     mock.patch.object(mcp_server.core, "search_text", return_value="search") as search:
                 response = self.call_tool("memory_search", {"query": "task", "top_k": top_k})
                 self.assertFalse(response["result"]["isError"])
-                search.assert_called_once_with("task", top_k, "all", method="agentic")
+                search.assert_called_once_with("task", top_k, "all", method="agentic", strict=True)
 
     def test_search_schema_defaults_to_agentic_with_explicit_hybrid_available(self):
         tools = self.server.respond(request("tools/list"))["result"]["tools"]
@@ -144,7 +145,7 @@ class McpTests(unittest.TestCase):
         schema = search["inputSchema"]
         self.assertNotIn("method", schema["required"])
         self.assertEqual(schema["properties"]["method"]["type"], "string")
-        self.assertEqual(set(schema["properties"]["method"]["enum"]), {"hybrid", "agentic"})
+        self.assertEqual(set(schema["properties"]["method"]["enum"]), {"hybrid", "agentic", "context"})
         self.assertEqual(schema["properties"]["method"]["default"], "agentic")
 
     def test_search_timeout_schema_is_optional_positive_number_without_a_default(self):
@@ -156,7 +157,7 @@ class McpTests(unittest.TestCase):
         self.assertNotIn("default", schema["properties"]["timeout"])
 
     def test_search_timeout_passes_positive_integer_and_fractional_seconds_as_budget(self):
-        for method in ("hybrid", "agentic"):
+        for method in ("hybrid", "agentic", "context"):
             for timeout in (.25, 180, 240.5):
                 with self.subTest(method=method, timeout=timeout), \
                         mock.patch.object(mcp_server.core, "search_text", return_value="found") as search:
@@ -165,7 +166,7 @@ class McpTests(unittest.TestCase):
                         "method": method, "timeout": timeout})
                 self.assertFalse(response["result"]["isError"])
                 search.assert_called_once_with("historical question", 100, "practices",
-                                               method=method, budget=timeout)
+                                               method=method, strict=True, budget=timeout)
 
     def test_invalid_search_timeout_is_rejected_before_dispatch(self):
         for timeout in (0, -1, 10 ** 400, "180", None, True, False, [], {},
@@ -177,7 +178,7 @@ class McpTests(unittest.TestCase):
                 search.assert_not_called()
 
     def test_search_methods_preserve_kind_and_server_sized_or_large_top_k(self):
-        for method in ("hybrid", "agentic"):
+        for method in ("hybrid", "agentic", "context"):
             for kind in ("all", "episodes", "practices"):
                 for top_k in (-1, 21, 100):
                     with self.subTest(method=method, kind=kind, top_k=top_k), \
@@ -186,7 +187,8 @@ class McpTests(unittest.TestCase):
                             "query": "implicit historical question", "top_k": top_k,
                             "kind": kind, "method": method})
                         self.assertFalse(response["result"]["isError"])
-                        search.assert_called_once_with("implicit historical question", top_k, kind, method=method)
+                        search.assert_called_once_with("implicit historical question", top_k, kind,
+                                                       method=method, strict=True)
 
     def test_invalid_method_is_rejected_before_dispatch(self):
         with mock.patch.object(mcp_server.core, "search_text") as search:
@@ -216,13 +218,42 @@ class McpTests(unittest.TestCase):
         self.assertEqual(api.call_count, 2)
         self.assertEqual([call.args[1]["method"] for call in api.call_args_list], ["agentic", "hybrid"])
 
+    def test_context_search_routes_episodes_to_context_and_surfaces_cited(self):
+        seen = []
+
+        def fake_api(path, body, timeout):
+            seen.append((path, dict(body)))
+            if path == "/api/v2/memory/context":
+                return {"data": {"episodes": [{"id": "ep-1", "summary": "context answer",
+                                               "timestamp": "2026-12-01", "cited": True}]}}
+            return {"data": {"agent_cases": [{"id": "case-1", "task_intent": "practice task",
+                                              "key_insight": "practice insight", "score": 0.9}]}}
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(mcp_server.core, "STATE", Path(tmp)), \
+                mock.patch.object(mcp_server.core, "api", side_effect=fake_api):
+            result = self.call_tool("memory_search", {
+                "query": "cross session topic shift", "method": "context"})["result"]
+        self.assertFalse(result["isError"])
+        text = result["content"][0]["text"]
+        self.assertIn("[cited] context answer", text)
+        self.assertIn("practice insight", text)
+        context_calls = [b for p, b in seen if p == "/api/v2/memory/context"]
+        search_calls = [b for p, b in seen if p == "/api/v2/memory/search"]
+        self.assertEqual(len(context_calls), 1)
+        self.assertEqual(context_calls[0]["method"], "context")
+        self.assertNotIn("agent_id", context_calls[0])
+        self.assertNotIn("min_score", context_calls[0])
+        self.assertEqual(len(search_calls), 1)
+        self.assertEqual(search_calls[0]["method"], "agentic")
+
     def test_read_tools_pass_valid_defaults(self):
         with mock.patch.object(mcp_server.core, "profile_text", return_value="profile") as profile:
             self.assertFalse(self.call_tool("memory_profile", {})["result"]["isError"])
             profile.assert_called_once_with(limit=8000, with_ids=True)
         with mock.patch.object(mcp_server.core, "search_text", return_value="search") as search:
             self.assertFalse(self.call_tool("memory_search", {"query": "task"})["result"]["isError"])
-            search.assert_called_once_with("task", 5, "all", method="agentic")
+            search.assert_called_once_with("task", 5, "all", method="agentic", strict=True)
         with mock.patch.object(mcp_server.core, "recent_text", return_value="recent") as recent:
             self.assertFalse(self.call_tool("memory_recent", {})["result"]["isError"])
             recent.assert_called_once_with(7, 20)

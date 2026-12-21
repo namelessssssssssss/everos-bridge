@@ -196,7 +196,10 @@ class AntigravityTests(IsolatedCore):
             recovered_msg = recovered["injectSteps"][0]["ephemeralMessage"]
             self.assertIn("【EverOS 用户画像】", recovered_msg)
             self.assertIn("【EverOS 检索用法】", recovered_msg)
+            self.assertIn('memory_search(method="context")', recovered_msg)
+            self.assertIn("[cited]", recovered_msg)
             self.assertEqual(search_mock.call_count, 2)
+            self.assertEqual([c.kwargs["method"] for c in search_mock.call_args_list], ["context", "agentic"])
 
     def test_zero_indexed_invocation_and_changing_steps_do_not_repeat_search_within_turn(self):
         self.write_transcripts([user_step(0, "排查重复注入")])

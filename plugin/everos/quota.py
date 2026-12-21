@@ -22,7 +22,7 @@ CST = timezone(timedelta(hours=8))
 COOLDOWN = 900
 DEFAULT_DAILY_BUDGET = 40
 RESOURCES = ("mcu", "retrieval")
-READ_PATHS = {"/api/v2/memory/get", "/api/v2/memory/search",
+READ_PATHS = {"/api/v2/memory/get", "/api/v2/memory/search", "/api/v2/memory/context",
               "/api/v1/memories/get", "/api/v1/memories/search"}
 WRITE_PATHS = {"/api/v2/memory/add", "/api/v2/memory/flush", "/api/v2/memory/edit",
                "/api/v1/memories", "/api/v1/memories/flush",
