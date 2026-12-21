@@ -51,6 +51,7 @@ class McpTests(unittest.TestCase):
         self.assertEqual(result["capabilities"], {"tools": {"listChanged": False}})
         self.assertEqual(result["serverInfo"]["name"], "everos")
         self.assertIn("每条提问前", result["instructions"])
+        self.assertIn("会话首轮调用 memory_search(method=context)", result["instructions"])
         self.assertIn("memory_search(method=context)", result["instructions"])
         self.assertNotIn("时再检索", result["instructions"])
         self.assertEqual(self.server.host, "codex")

@@ -18,7 +18,7 @@ STARTUP_GUIDE = (
     "用户画像只是概览，自动召回也只覆盖当前问题。遇到不熟悉的概念、缩写、项目/系统名、人物关系或背景时，"
     "主动结合当前任务查询 EverOS，先弄清含义、来龙去脉及与任务的关系，不必等用户明确要求回忆。"
     "常规每轮首次检索默认使用 memory_search(method=\"agentic\")，将具体概念与任务线索组合检索；"
-    "会话首轮提示词 hook 已自动走 context（可用 EVEROS_PROMPT_CONTEXT 或 EVEROS_PROMPT_FIRST_METHOD 调整）；"
+    "会话首轮提示词 hook 默认按 context 尝试检索（可用 EVEROS_PROMPT_CONTEXT 或 EVEROS_PROMPT_FIRST_METHOD 调整；本说明本身不证明检索已执行或成功）；"
     "当遇到上下文压缩或重置恢复、明显话题转向，或跨会话多跳追踪的复杂难题时，由 Agent 主动调用 "
     "memory_search(method=\"context\") 检索一轮；结果带 [cited] 标记或摘要截断时，"
     "优先用 memory_open 分页读正文，再沿结果中的 1–2 条关键实体、历史决定或依赖定向补查。"

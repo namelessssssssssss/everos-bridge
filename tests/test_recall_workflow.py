@@ -62,6 +62,9 @@ class RetrievalWorkflowTests(IsolatedCore):
             self.assertIn('memory_search(method="context")', doc)
             self.assertIn("memory_open", doc)
             self.assertIn("[cited]", doc)
+        self.assertNotIn("已自动走 context", recall.STARTUP_GUIDE)
+        self.assertIn("默认按 context 尝试检索", recall.STARTUP_GUIDE)
+        self.assertIn("不证明检索已执行或成功", recall.STARTUP_GUIDE)
 
     def test_search_reports_expandable_id_date_source_and_truncation(self):
         self.api.side_effect = lambda path, body, timeout: {"data": {"episodes": [{
