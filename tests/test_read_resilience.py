@@ -560,6 +560,119 @@ class ReadResilienceTests(IsolatedCore):
             release1.set()
             release2.set()
 
+    def test_context_cited_episodes_relay_to_practices_hybrid_when_v2a_misses(self):
+        seen = []
+
+        def fake_relay_hit(path, body, timeout):
+            seen.append((path, dict(body)))
+            if path == "/api/v2/memory/context":
+                return {"data": {"episodes": [
+                    {"id": "e1", "subject": "R7 租约熔断与重试限制",
+                     "summary": "组件 A 受 R7 租约限制关闭了自动重试",
+                     "timestamp": "2026-12-01", "cited": True},
+                    {"id": "e2", "subject": "无关背景", "summary": "非引用背景",
+                     "timestamp": "2026-12-01", "cited": False},
+                ]}}
+            if body.get("agent_id"):
+                if "R7 租约熔断与重试限制" in body["query"]:
+                    self.assertEqual(body["method"], "hybrid")
+                    self.assertLessEqual(len(body["query"]), 500)
+                    return {"data": {"agent_cases": [
+                        {"id": "c-relay-hi", "task_intent": "排查 R7 租约导致重试失效",
+                         "key_insight": "检查租约版本后再决定是否恢复重试", "score": 0.82},
+                        {"id": "c-relay-lo", "task_intent": "低分噪声做法",
+                         "key_insight": "不应通过 0.55 门槛", "score": 0.30},
+                    ]}}
+                return {"data": {"agent_cases": []}}
+            raise AssertionError(f"unexpected call {path} {body}")
+
+        self.api.side_effect = fake_relay_hit
+        notices = []
+        items = core.search_items("为什么之前关了自动重试", kind="all", method="context", budget=5, notices=notices)
+        ids = [it["id"] for it in items]
+        self.assertIn("e1", ids)
+        self.assertIn("c-relay-hi", ids)
+        self.assertNotIn("c-relay-lo", ids)
+        self.assertTrue(any("已结合 context 核心引用线索接力补查做法记忆" in n for n in notices), notices)
+        relay_calls = [b for p, b in seen if p == "/api/v2/memory/search" and "R7 租约熔断与重试限制" in b["query"]]
+        self.assertEqual(len(relay_calls), 1)
+
+        # Low-score-only relay results (< AGENT_MIN_SCORE) are filtered without emitting a false relay notice.
+        self.api.reset_mock()
+
+        def fake_relay_low_only(path, body, timeout):
+            if path == "/api/v2/memory/context":
+                return {"data": {"episodes": [
+                    {"id": "e1", "subject": "R7 租约熔断", "summary": "组件 A 限制",
+                     "timestamp": "2026-12-01", "cited": True},
+                ]}}
+            if body.get("agent_id") and "R7 租约熔断" in body["query"]:
+                return {"data": {"agent_cases": [
+                    {"id": "c-low", "task_intent": "noise", "key_insight": "low", "score": 0.25},
+                ]}}
+            return {"data": {"agent_cases": []}}
+
+        self.api.side_effect = fake_relay_low_only
+        low_notices = []
+        low_items = core.search_items("为什么关重试", kind="all", method="context", budget=5, notices=low_notices)
+        self.assertEqual([it["id"] for it in low_items], ["e1"])
+        self.assertFalse(any("接力补查做法记忆" in n for n in low_notices), low_notices)
+
+    def test_context_practice_relay_respects_guards_and_never_runs_on_quota_or_existing_hits(self):
+        # 1. No cited=True episodes -> no relay.
+        seen = []
+
+        def no_cited(path, body, timeout):
+            seen.append((path, dict(body)))
+            if path == "/api/v2/memory/context":
+                return {"data": {"episodes": [
+                    {"id": "e1", "subject": "普通背景", "summary": "未标记 cited",
+                     "timestamp": "2026-12-01", "cited": False},
+                ]}}
+            return {"data": {"agent_cases": []}}
+
+        self.api.side_effect = no_cited
+        core.search_items("普通问题", kind="all", method="context", budget=5)
+        self.assertFalse(any("普通背景" in b["query"] for _, b in seen))
+
+        # 2. v2a failed with quota_exceeded -> NEVER fires relay.
+        seen.clear()
+
+        def v2a_quota(path, body, timeout):
+            seen.append((path, dict(body)))
+            if path == "/api/v2/memory/context":
+                return {"data": {"episodes": [
+                    {"id": "e1", "subject": "敏感线索", "summary": "带 cited",
+                     "timestamp": "2026-12-01", "cited": True},
+                ]}}
+            raise core.quota.QuotaError("retrieval", 0)
+
+        self.api.side_effect = v2a_quota
+        items = core.search_items("配额边界问题", kind="all", method="context", budget=5)
+        self.assertEqual([it["id"] for it in items], ["e1"])
+        self.assertFalse(any("敏感线索" in b["query"] for _, b in seen))
+
+        # 3. Remaining budget <= 0.5s -> skips relay without overshooting budget.
+        seen.clear()
+
+        def tight_budget(path, body, timeout):
+            seen.append((path, dict(body)))
+            if path == "/api/v2/memory/context":
+                return {"data": {"episodes": [
+                    {"id": "e1", "subject": "预算边界线索", "summary": "带 cited",
+                     "timestamp": "2026-12-01", "cited": True},
+                ]}}
+            return {"data": {"agent_cases": []}}
+
+        self.api.side_effect = tight_budget
+        core.search_items("短预算", kind="all", method="context", budget=0.4)
+        self.assertFalse(any("预算边界线索" in b["query"] for _, b in seen))
+
+        # 4. kind="episodes" -> never touches v2a relay.
+        seen.clear()
+        core.search_items("只查事件", kind="episodes", method="context", budget=5)
+        self.assertEqual([p for p, _ in seen], ["/api/v2/memory/context"])
+
 
 if __name__ == "__main__":
     import unittest

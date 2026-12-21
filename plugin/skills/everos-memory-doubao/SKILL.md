@@ -32,7 +32,7 @@ everos-mcp list                       # 应包含 memory_flush 等 memory_* 工�
   - 同会话后续常规提问仍用 `agentic`（省略 `method` 也默认 `agentic`）：
     `everos-mcp memory_search '{"query":"<按当前提问改写>","kind":"all","top_k":5,"method":"agentic","session_id":"dw_<会话id>"}'`
   - 豆包上 `agentic` 与 `context` 的总预算均默认 **600 秒**（含按轨道降级 `agentic` 与切换 `/api/v2/memory/search` 回退 `hybrid`），客户端等 630 秒；可用 `EVEROS_DOUBAO_AGENTIC_TIMEOUT` 或按次 `"timeout"` 改。实测通常 30–60 秒返回。
-  - 问“以前怎么做的”用 `"kind":"practices"`；对 `kind="practices"` 传 `method="context"` 时会直接路由到做法轨道 `agentic` 检索并附带提示（`POST /api/v2/memory/context` 仅支持云端用户情景轨道，`kind="all"` 时会与做法轨道 `agentic` 并行执行）。自托管返回 HTTP 404/405/501 时按轨道降级，`quota_exceeded` 硬配额熔断不回退。
+  - 问“以前怎么做的”用 `"kind":"practices"`；对 `kind="practices"` 传 `method="context"` 时会直接路由到做法轨道 `agentic` 检索并附带提示（`POST /api/v2/memory/context` 仅支持云端用户情景轨道，`kind="all"` 时与做法轨道 `agentic` 并行，若用户轨道返回 `[cited]` 而做法轨道未命中则自动接力补查一次做法 `hybrid`）。自托管返回 HTTP 404/405/501 时按轨道降级，`quota_exceeded` 硬配额熔断不回退。
 - `<会话id>` 取主项目目录 `~/Doubao/chats/<会话id>` 的末段；同一会话内保持不变。
 - 本轮同一问题已有充分证据时复用，不为凑调用次数重复检索。
 
@@ -74,7 +74,7 @@ everos-mcp list                       # 应包含 memory_flush 等 memory_* 工�
 - 结论、决策、纠错、偏好、项目事实：`everos-mcp memory_remember @<args.json>`，参数
   `{"topic","content","user_said","conversation_id":"dw_<会话id>"}`；同一话题沿用同一个 topic。已采集过本会话时自动并入同一 `dw_...` 会话缓冲，首轮尚未采集时归入 `doubao_work_<YYYYMMDD>` 当日连续缓冲，不再按 topic 拆碎成 2 条消息一个 MemCell。
 - 排障/工具用法闭环：`everos-mcp memory_record_practice @<args.json>`，至少 3 个真实步骤；
-  失败的步骤标 `"outcome":"failed"`，意外标 `"unexpected"`，用户纠正原话填 `user_correction`。
+  失败的步骤标 `"outcome":"failed"`，意外标 `"unexpected"`，用户纠正原话填 `user_correction`；排障若产出需跨会话沿用的长期业务事实或约束，另用 `memory_remember` 在主会话留 1–2 句结论并标注 `topic`。
 - v2 写入确认 add 后不自动 flush；交接、流程完成、话题转移或检索必须依赖最新内容时，由 agent 判断必要性，调用 `memory_flush` 或 `everos flush` 指定一个目标并说明 `reason`，不要每次写入后机械调用。其余交给服务端处理；Cloud 两小时无新消息的自动抽取不代表所有自托管或旧版服务都有此保证。hook 注入的原生 `session_id` 传 `conversation_id`；结构化写入回执中的 EverOS ID 传 `session_id`，二选一。只抽取已送达的内容，不采集当前尚未保存的最终回复。v1 保留兼容抽取行为。
 - `everos-mcp memory_flush @<args.json>`：使用写入回执中的 EverOS `session_id` 和必要性 `reason`。Doubao 采集也可对指定会话显式使用 `everos-doubao-ingest --current --flush`，但不要每轮默认开启；它不能采集尚未产生的最终回复。
 - 画像写错或过期：先 `memory_profile` 拿 item_id，再 `memory_fix_profile`，每条写 reason。
