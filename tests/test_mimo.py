@@ -113,6 +113,14 @@ class MimoRecallTests(IsolatedCore):
                                   {"session_id": "s3", "query": "<system-reminder>noise"})
         self.assertEqual((code, text), (0, ""))
 
+    def test_first_prompt_uses_context_and_second_uses_agentic(self):
+        with patch.object(core, "search_items", return_value=[]) as search, \
+                patch.object(core, "profile_text", return_value=""):
+            code1, _ = self.run_cli(["--mimo-recall"], {"session_id": "mimo-turns", "query": "first q", "first": True})
+            code2, _ = self.run_cli(["--mimo-recall"], {"session_id": "mimo-turns", "query": "second q"})
+        self.assertEqual((code1, code2), (0, 0))
+        self.assertEqual([c.kwargs["method"] for c in search.call_args_list], ["context", "agentic"])
+
 
 class MimoWriteTests(IsolatedCore):
     def run_cli(self, payload):

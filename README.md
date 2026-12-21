@@ -45,7 +45,7 @@ Memory supplies context; your agent still needs the relevant files, permissions,
 ## How it fits into your day
 
 1. **Work in your usual agent.** With automatic capture enabled, user and assistant conversation text is saved as you work. You can also ask your agent to remember an important decision or record a useful troubleshooting process.
-2. **Bring relevant history into the next question.** Automatic integrations retrieve memories before each prompt. In other clients, the agent follows its memory instructions or your request to search.
+2. **Bring relevant history into the next question.** Automatic integrations retrieve memories before each prompt (using `context` retrieval on a session's first turn and `agentic` retrieval on subsequent regular turns, with per-source `hybrid` fallback). In other clients, the agent follows its memory instructions or your request to search.
 3. **Continue across sessions and devices.** Connect another supported agent to the same EverOS service, account, and user ID to retrieve those memories there. New memories become searchable after the service processes them.
 
 ### The memory loop

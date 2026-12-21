@@ -44,7 +44,8 @@ class IsolatedCore(unittest.TestCase):
         os.environ.pop("EVEROS_AGENTIC_TIMEOUT", None)
         os.environ.pop("EVEROS_CASE_WAIT", None)
         for key in ("EVEROS_WRITE_MODE", "EVEROS_DAILY_WRITE_BUDGET",
-                    "EVEROS_ECO_ASSISTANT_CHARS", "EVEROS_ECO_USER_CHARS"):
+                    "EVEROS_ECO_ASSISTANT_CHARS", "EVEROS_ECO_USER_CHARS",
+                    "EVEROS_PROMPT_CONTEXT", "EVEROS_PROMPT_FIRST_METHOD"):
             os.environ.pop(key, None)
         self.stack.enter_context(patch.dict(os.environ, {
             "EVEROS_HOME": str(self.root), "EVEROS_USER_ID": "test_owner",
@@ -740,8 +741,8 @@ class AgenticRecallTests(IsolatedCore):
             hook.on_prompt({"session_id": "agentic-every-turn", "prompt": "first question"})
             hook.on_prompt({"session_id": "agentic-every-turn", "prompt": "next question"})
         self.assertEqual(search.call_count, 2)
+        self.assertEqual([call.kwargs["method"] for call in search.call_args_list], ["context", "agentic"])
         for call in search.call_args_list:
-            self.assertEqual(call.kwargs["method"], "agentic")
             self.assertGreater(call.kwargs["budget"], 179)
             self.assertLessEqual(call.kwargs["budget"], 180)
 
@@ -768,17 +769,23 @@ class AgenticRecallTests(IsolatedCore):
                 return {"data": {"episodes": [self.episode()]}}
             return {"data": {"agent_cases": [self.case()]}}
         self.api.side_effect = api
-        for host in ("claude", "codex", "kimi", "kimi_desktop", "trae", "mimocode"):
+        for host in ("claude", "codex", "kimi", "kimi_desktop", "trae", "mimocode", "antigravity"):
             with self.subTest(host=host):
                 self.api.reset_mock()
                 for turn in (1, 2):
                     payload = {"session_id": host, "hook_event_name": "UserPromptSubmit",
                                "prompt": "meaningful question", "client_type": host, "turn_id": turn}
                     args = ["hook.py"]
+                    env_patch = {}
                     if host == "mimocode":
                         args.append("--mimo-recall")
                         payload = {"session_id": host, "query": "meaningful question", "first": turn == 1}
-                    with patch.object(hook, "HOST_OVERRIDE", host), patch.object(sys, "argv", args), \
+                    elif host == "antigravity":
+                        env_patch = {"EVEROS_HOOK_EVENT": "PreInvocation", "EVEROS_HOST": "antigravity"}
+                        payload = {"conversationId": host, "invocationNum": 0, "initialNumSteps": turn,
+                                   "turn_id": turn, "lastUserInput": "<USER_REQUEST>\nmeaningful question\n</USER_REQUEST>"}
+                    with patch.dict(os.environ, env_patch), \
+                            patch.object(hook, "HOST_OVERRIDE", host), patch.object(sys, "argv", args), \
                             patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
                             contextlib.redirect_stdout(io.StringIO()) as out:
                         self.assertEqual(hook.main(), 0)
@@ -786,11 +793,83 @@ class AgenticRecallTests(IsolatedCore):
                         self.assertIn("the direct historical answer", out.getvalue())
                     else:
                         self.assertNotIn("the direct historical answer", out.getvalue())
-                calls = [c for c in self.api.call_args_list if c.args[0].endswith("/search")]
+                calls = [c for c in self.api.call_args_list if c.args[0].endswith(("/search", "/context"))]
                 self.assertEqual(len(calls), 4)
-                for call in calls:
+                turn1 = {c.args[0]: c.args[1] for c in calls[:2]}
+                self.assertEqual(set(turn1), {"/api/v2/memory/context", "/api/v2/memory/search"})
+                self.assertEqual(turn1["/api/v2/memory/context"]["method"], "context")
+                self.assertNotIn("agent_id", turn1["/api/v2/memory/context"])
+                self.assertNotIn("min_score", turn1["/api/v2/memory/context"])
+                self.assertEqual(turn1["/api/v2/memory/search"]["method"], "agentic")
+                self.assertIn("agent_id", turn1["/api/v2/memory/search"])
+                for call in calls[2:]:
+                    self.assertEqual(call.args[0], "/api/v2/memory/search")
                     self.assertEqual(call.args[1]["method"], "agentic")
                     self.assertNotIn("min_score", call.args[1])
+
+    def test_prompt_context_and_first_method_switches_and_fail_open_vs_strict(self):
+        self.assertEqual(core.prompt_first_method({}), "context")
+        for flag in ("1", "true", "TRUE", "on", "yes", ""):
+            self.assertEqual(core.prompt_first_method({"EVEROS_PROMPT_CONTEXT": flag}, strict=True), "context")
+        for flag in ("0", "false", "FALSE", "off", "no"):
+            self.assertEqual(core.prompt_first_method(
+                {"EVEROS_PROMPT_CONTEXT": flag, "EVEROS_PROMPT_FIRST_METHOD": "hybrid"}, strict=True), "agentic")
+        for method in ("context", "agentic", "hybrid", " Context ", "AGENTIC"):
+            self.assertEqual(core.prompt_first_method(
+                {"EVEROS_PROMPT_CONTEXT": "1", "EVEROS_PROMPT_FIRST_METHOD": method}, strict=True),
+                method.strip().lower())
+        for bad in ("maybe", "2"):
+            self.assertEqual(core.prompt_first_method({"EVEROS_PROMPT_CONTEXT": bad}, strict=False), "context")
+            with self.assertRaisesRegex(ValueError, "EVEROS_PROMPT_CONTEXT"):
+                core.prompt_first_method({"EVEROS_PROMPT_CONTEXT": bad}, strict=True)
+        for bad in ("vector", "deep", True):
+            self.assertEqual(core.prompt_first_method({"EVEROS_PROMPT_FIRST_METHOD": bad}, strict=False), "context")
+            with self.assertRaisesRegex(ValueError, "EVEROS_PROMPT_FIRST_METHOD"):
+                core.prompt_first_method({"EVEROS_PROMPT_FIRST_METHOD": bad}, strict=True)
+
+        with patch.dict(os.environ, {"EVEROS_PROMPT_CONTEXT": "0", "EVEROS_PROMPT_FIRST_METHOD": "hybrid"}), \
+                patch.object(core, "search_items", return_value=[]) as search:
+            hook.on_prompt({"session_id": "ctx-off", "prompt": "first question"})
+            hook.on_prompt({"session_id": "ctx-off", "prompt": "second question"})
+        self.assertEqual([c.kwargs["method"] for c in search.call_args_list], ["agentic", "agentic"])
+
+        with patch.dict(os.environ, {"EVEROS_PROMPT_CONTEXT": "invalid", "EVEROS_PROMPT_FIRST_METHOD": "hybrid"}), \
+                patch.object(core, "search_items", return_value=[]) as search:
+            hook.on_prompt({"session_id": "ctx-failopen", "prompt": "first question"})
+            hook.on_prompt({"session_id": "ctx-failopen", "prompt": "second question"})
+        self.assertEqual([c.kwargs["method"] for c in search.call_args_list], ["hybrid", "agentic"])
+
+        # EVEROS_PROMPT_CONTEXT=0 does not block explicit method="context".
+        self.api.return_value = {"data": {"episodes": [self.episode()]}}
+        with patch.dict(os.environ, {"EVEROS_PROMPT_CONTEXT": "0"}):
+            core.search_items("explicit context query", kind="episodes", method="context", budget=1)
+        self.assertEqual(self.api.call_args.args[0], "/api/v2/memory/context")
+
+    def test_reset_context_and_compaction_preserve_turns_so_prompt_hooks_stay_agentic(self):
+        import recall
+        with patch.object(core, "search_items", return_value=[]) as search:
+            hook.on_prompt({"session_id": "compact-turns", "prompt": "first question"})
+            payload = json.dumps({"session_id": "compact-turns", "hook_event_name": "PreCompact"})
+            with patch.dict(os.environ, {"EVEROS_WRITE": "0"}), patch.object(hook.sys, "argv", ["hook.py"]), \
+                    patch.object(hook.sys, "stdin", io.StringIO(payload)):
+                self.assertEqual(hook.main(), 0)
+            state_after_compact = core.load_state(recall.state_path("compact-turns"))
+            self.assertEqual(state_after_compact["turns"], 1)
+            self.assertEqual(state_after_compact["coverage"], {})
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                hook.on_prompt({"session_id": "compact-turns", "prompt": "post compact question"})
+        self.assertEqual([c.kwargs["method"] for c in search.call_args_list], ["context", "agentic"])
+        injected = json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"]
+        self.assertIn('memory_search(method="context")', injected)
+
+        # Direct recall.reset_context (also invoked by memory_context stage=recover) preserves turns.
+        with recall.locked("direct-reset") as st:
+            st["turns"] = 3
+            st["coverage"] = {"q": {"refs": ["x"]}}
+            recall.reset_context(st)
+        reloaded = core.load_state(recall.state_path("direct-reset"))
+        self.assertEqual(reloaded["turns"], 3)
+        self.assertEqual(reloaded["coverage"], {})
 
     def test_prompt_injects_per_track_fallback_notices_and_keeps_dedup(self):
         def search(*args, **kwargs):
@@ -1082,6 +1161,30 @@ class DoctorTests(IsolatedCore):
                 self.assertEqual(out.returncode, 1 if failure else 0, out.stderr)
                 self.assertIn("失败：" if failure else "OK", out.stdout)
                 self.assertNotIn("test_key", out.stdout + out.stderr)
+
+    def test_doctor_validates_prompt_context_and_first_method_and_reports_active_method(self):
+        self.api.return_value = {"data": {"total_count": 0}}
+        with patch.dict(os.environ, {"EVEROS_PROMPT_CONTEXT": "false", "EVEROS_PROMPT_FIRST_METHOD": "hybrid"}):
+            report, healthy = core.doctor_result()
+        self.assertTrue(healthy)
+        self.assertIn("首轮检索 agentic", report)
+
+        with patch.dict(os.environ, {"EVEROS_PROMPT_CONTEXT": "true", "EVEROS_PROMPT_FIRST_METHOD": "hybrid"}):
+            report, healthy = core.doctor_result()
+        self.assertTrue(healthy)
+        self.assertIn("首轮检索 hybrid", report)
+
+        with patch.dict(os.environ, {"EVEROS_PROMPT_CONTEXT": "maybe"}):
+            report, healthy = core.doctor_result()
+        self.assertFalse(healthy)
+        self.assertIn("配置错误", report)
+        self.assertIn("EVEROS_PROMPT_CONTEXT", report)
+
+        with patch.dict(os.environ, {"EVEROS_PROMPT_FIRST_METHOD": "vector"}):
+            report, healthy = core.doctor_result()
+        self.assertFalse(healthy)
+        self.assertIn("配置错误", report)
+        self.assertIn("EVEROS_PROMPT_FIRST_METHOD", report)
 
     def test_unexpected_doctor_exception_is_nonzero_but_lifecycle_keeps_fail_open(self):
         with patch.object(sys, "argv", ["hook.py", "--doctor"]), \

@@ -47,6 +47,22 @@ class RetrievalWorkflowTests(IsolatedCore):
         # The handle reads from disk rather than an in-memory server map.
         self.assertIn("Do not repeat", recall.open_memory(first))
 
+    def test_snapshot_whitelist_preserves_cited_without_changing_uncited_handles(self):
+        base_record = {"id": "row", "summary": "summary", "episode": "details", "timestamp": "2026-01-01"}
+        uncited = recall.snapshot({"id": "row", "kind": "episode", "text": "summary"}, base_record, "v2/episode")
+        cited = recall.snapshot({"id": "row", "kind": "episode", "text": "summary", "cited": True},
+                                dict(base_record, cited=True), "v2/episode")
+        self.assertNotEqual(uncited["ref"], cited["ref"])
+        self.assertNotIn('"cited"', recall.open_memory(uncited["ref"]))
+        opened_cited = json.loads(recall.open_memory(cited["ref"]))
+        self.assertIs(json.loads(opened_cited["text"])["cited"], True)
+
+    def test_startup_guide_and_policy_explain_context_triggers_and_memory_open(self):
+        for doc in (recall.STARTUP_GUIDE, recall.POLICY):
+            self.assertIn('memory_search(method="context")', doc)
+            self.assertIn("memory_open", doc)
+            self.assertIn("[cited]", doc)
+
     def test_search_reports_expandable_id_date_source_and_truncation(self):
         self.api.side_effect = lambda path, body, timeout: {"data": {"episodes": [{
             "id": "episode", "summary": "short finding", "episode": "details " * 70,

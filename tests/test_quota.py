@@ -51,12 +51,17 @@ class QuotaTests(IsolatedCore):
         self.assertEqual(self.net.call_count, 2)
 
     def test_retrieval_exhaustion_does_not_block_writes_or_retry_reads(self):
+        self.assertIn('/api/v2/memory/context', quota.READ_PATHS)
+        self.assertEqual(quota.Gate.for_path(core.STATE, core.cfg(), '/api/v2/memory/context').resource, 'retrieval')
         self.net.side_effect = [refusal("retrieval"), io.BytesIO(b'{"data":{"status":"extracted"}}')]
         with patch.object(core, "api", self.real_api):
             found = core._read_jobs({"v2u": ('/api/v2/memory/search', {'method':'hybrid'})}, 1)
         self.assertFalse(found)
         self.assertFalse(found.failures['v2u']['retryable'])
         self.assertEqual(found.failures['v2u']['quota_type'], 'retrieval')
+        with self.assertRaises(quota.QuotaError) as cached_context:
+            self.real_api('/api/v2/memory/context', {'user_id': 'test_owner', 'query': 'synthetic', 'method': 'context'})
+        self.assertTrue(cached_context.exception.cached)
         self.assertEqual(self.real(), response('extracted'))
         self.assertEqual(self.net.call_count, 2)
 

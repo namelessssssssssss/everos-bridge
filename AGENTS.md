@@ -25,7 +25,7 @@
 
 目标：按当前宿主的实际能力重建默认记忆流程，不把仅有 MCP 或 skill 的宿主说成已经自动运行：
 - 会话开始先提供主动检索使用说明，再读取画像；按宿主能力自动注入或由 agent 主动调用；
-- 每条提问首次检索使用 agentic，失败或未命中按轨道回退 hybrid；支持时自动注入，其他情况下由 agent 按指令调用；
+- 会话首轮提示词 hook 自动使用 context（`POST /api/v2/memory/context`），同会话后续常规提问使用 agentic，失败或未命中按轨道显式切换至 `/api/v2/memory/search` 回退 hybrid（自托管返回 404/405/501 时按轨道降级，`quota_exceeded` 硬配额熔断不回退）；支持时自动注入，其他情况下由 agent 按指令调用；
 - 支持自动采集的宿主每轮保存对话；其他宿主按自身 skill 或工具显式保存可用内容；
 - 关键节点用 MCP 工具补写结构化记录，并分别说明自动与主动调用能力。
 
@@ -86,9 +86,9 @@
 ## 日常读写（接入后的默认行为）
 
 - **读**：
-  - 有 hook 的 agent 会自动注入：会话开始注入画像，每条提问先用 agentic 检索并注入相关记忆；
-  - 没有 hook 的 agent，每条提问首次调 `memory_search(method="agentic")`，会话开始调 `memory_profile`；
-  - 任务中发现新线索、失败或历史决定缺口时主动定向补查；摘要不足用 memory_open 展开。memory_context 可保存本机任务线索，压缩恢复后清除过期覆盖。已有注入仅覆盖对应问题。
+  - 有 hook 的 agent 会自动注入：会话开始注入画像，提示词 hook 在会话首轮自动使用 `context`（可通过 `EVEROS_PROMPT_CONTEXT` / `EVEROS_PROMPT_FIRST_METHOD` 配置）、同会话后续常规提问使用 `agentic` 检索并注入相关记忆；
+  - 没有 hook 的 agent，会话开始调 `memory_profile`，会话首轮调 `memory_search(method="context")`，同会话后续常规提问首次调 `memory_search(method="agentic")`；
+  - 上下文压缩或重置恢复后、话题转向或遇到跨会话多跳难题时，由 agent 主动调用 `memory_search(method="context")` 查一轮；任务中发现新线索、失败或历史决定缺口时主动定向补查；结果带 `[cited]` 标记或摘要不足时优先用 `memory_open` 展开。`memory_context` 可保存本机任务线索，压缩恢复后清除过期覆盖。已有注入仅覆盖对应问题。
   - 首轮结果中的实体、旧决定或依赖若影响当前未解问题，展开正文后按“原问题＋新标识＋待核实关系”二次搜索；保留上下层证据链，充分覆盖、无新增或重复命中时停止该分支。
   - 记忆只是背景参考，和当前对话冲突时以当前为准。
 - **写**：

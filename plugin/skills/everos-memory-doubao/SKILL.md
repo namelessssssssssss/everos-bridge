@@ -1,6 +1,6 @@
 ---
 name: everos-memory
-description: Doubao Work（豆包办公）harness 上的 EverOS 长期记忆读写入口。harness 不支持 agent 注册 MCP，也没有生命周期 hook；需要在会话开始读用户画像、每条提问首次用 agentic 检索相关记忆、任务中按证据缺口补查与展开、任务交付/纠错/偏好/决策/排障闭环时写入结构化记录、每轮结束前把对话原文入库时使用。Use for agentic recall of the user's long-term memory on every prompt and for storing durable facts, decisions and troubleshooting practices on Doubao Work.
+description: Doubao Work（豆包办公）harness 上的 EverOS 长期记忆读写入口。harness 不支持 agent 注册 MCP，也没有生命周期 hook；需要在会话开始读用户画像、会话首轮与压缩恢复/话题转向/跨会话多跳难题用 context 检索、后续常规提问首次用 agentic 检索相关记忆、任务中按证据缺口补查与展开、任务交付/纠错/偏好/决策/排障闭环时写入结构化记录、每轮结束前把对话原文入库时使用。Use for context and agentic recall of the user's long-term memory on every prompt and for storing durable facts, decisions and troubleshooting practices on Doubao Work.
 ---
 
 # EverOS 记忆 · Doubao Work（豆包办公）
@@ -25,12 +25,14 @@ everos-mcp list                       # 应包含 memory_flush 等 memory_* 工�
 - 遇到不熟悉的概念、缩写、项目/系统、人物关系或任务背景时，主动结合当前任务查询 EverOS；摘要不足用 memory_open 读正文，再沿一两条关键线索补查。证据充分或无新增时停止，不必等用户要求回忆。
 
 - 首轮先读画像：`everos-mcp memory_profile '{}'`
-- **每条用户消息的首次检索必须用 agentic**（首轮和后续轮都一样），不要先跑 hybrid 再决定是否深查。
+- **每条用户消息的首次检索使用 `context`（会话首轮）或 `agentic`（后续常规提问）**，`memory_search` 支持 `hybrid | agentic | context`，不要先跑 `hybrid` 再决定是否深查。
   **一律用 Bash 后台运行**（`run_in_background: true`），拿到任务 ID 后继续干活：
-  `everos-mcp memory_search '{"query":"<按当前提问改写>","kind":"all","top_k":5,"method":"agentic","session_id":"dw_<会话id>"}'`
-  - 豆包上 agentic 总预算默认 **600 秒**（含按轨道回退 hybrid），客户端等 630 秒；可用
-    `EVEROS_DOUBAO_AGENTIC_TIMEOUT` 或按次 `"timeout"` 改。实测通常 30–60 秒返回。
-  - 省略 method 也默认 agentic；显式写出便于自检。问“以前怎么做的”用 `"kind":"practices"`。
+  - 会话首轮，或遇到上下文压缩/重置恢复、话题转向、跨会话多跳难题时，优先用 `context`：
+    `everos-mcp memory_search '{"query":"<按当前提问改写>","kind":"all","top_k":5,"method":"context","session_id":"dw_<会话id>"}'`
+  - 同会话后续常规提问仍用 `agentic`（省略 `method` 也默认 `agentic`）：
+    `everos-mcp memory_search '{"query":"<按当前提问改写>","kind":"all","top_k":5,"method":"agentic","session_id":"dw_<会话id>"}'`
+  - 豆包上 `agentic` 与 `context` 的总预算均默认 **600 秒**（含按轨道降级 `agentic` 与切换 `/api/v2/memory/search` 回退 `hybrid`），客户端等 630 秒；可用 `EVEROS_DOUBAO_AGENTIC_TIMEOUT` 或按次 `"timeout"` 改。实测通常 30–60 秒返回。
+  - 问“以前怎么做的”用 `"kind":"practices"`；对 `kind="practices"` 传 `method="context"` 时会直接路由到做法轨道 `agentic` 检索并附带提示（`POST /api/v2/memory/context` 仅支持云端用户情景轨道，`kind="all"` 时会与做法轨道 `agentic` 并行执行）。自托管返回 HTTP 404/405/501 时按轨道降级，`quota_exceeded` 硬配额熔断不回退。
 - `<会话id>` 取主项目目录 `~/Doubao/chats/<会话id>` 的末段；同一会话内保持不变。
 - 本轮同一问题已有充分证据时复用，不为凑调用次数重复检索。
 
@@ -52,10 +54,9 @@ everos-mcp list                       # 应包含 memory_flush 等 memory_* 工�
 首次检索只覆盖当时的问题。制定方案、动手前，出现新报错/新实体/失败，准备向用户追问旧决定，
 或上下文被压缩恢复时，先判断历史证据是否已覆盖；有缺口再定向补查，证据已在上下文里就复用。
 
-- 补查：query 写当前要核实的问题和新标识，`context` 补现场线索（合计 ≤500 字）；补查可显式用
-  `"method":"hybrid"` 换速度。
-- 展开：结果行带 `id=em_…` 和 `truncated=true` 时，用
-  `everos-mcp memory_open '{"memory_id":"em_…","offset":0,"limit":4000}'` 读正文，`next_offset`
+- 补查：query 写当前要核实的问题和新标识，`context` 补现场线索（合计 ≤500 字）；压缩恢复、话题转向或跨会话多跳难题用 `"method":"context"` 查一轮，已知明确线索的快速补查可显式用 `"method":"hybrid"` 换速度。
+- 展开：结果行带 `[cited]` 标记或 `id=em_…` 且 `truncated=true` 时，优先用
+  `everos-mcp memory_open '{"memory_id":"em_…","offset":0,"limit":4000}'` 读正文（快照保留 `cited` 字段），`next_offset`
   非空就接着读。返回的是本机服务端记忆快照，不是原始聊天，也不代表实时事实。
 - 长任务转阶段：`everos-mcp memory_context '{"session_id":"dw_<会话id>","goal":"…","stage":"plan|act|new_evidence|recover","clues":"…"}'`（各字段 ≤500 字）。
   只更新本机上下文，不检索、不写 EverOS；压缩恢复用 `stage=recover` 清掉过期覆盖。
@@ -94,7 +95,7 @@ everos-doubao-ingest --current    # 只写当前会话
 ## 局限
 
 - 没有平台级注入/采集钩子，读写是否每轮执行取决于 agent 是否按本 skill 行动，无法强制。
-- agentic 首查预算 600 秒，是 owner 认可的质量换时间；前台同步调用会被 Bash 默认 120 秒超时或
+- `agentic` 与 `context` 首查预算均为 600 秒，是 owner 认可的质量换时间；前台同步调用会被 Bash 默认 120 秒超时或
   harness 通道打断，所以一律后台运行、按上面的节点决定何时等结果。
 - 会话记录格式是 harness 内部布局（`~/.doubao/agent_mode/workspace/.sessions/<sid>/agents/
   <main>/system/`），harness 改版可能需要同步更新 `plugin/doubao/doubao.py`。

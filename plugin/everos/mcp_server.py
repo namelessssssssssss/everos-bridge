@@ -19,11 +19,15 @@ import core  # noqa: E402
 import recall  # noqa: E402
 import rules as rulebook  # noqa: E402
 
-VERSION = "0.10.6"
+VERSION = "0.10.7"
 MAX_PENDING_TOOL_CALLS = 16
 INSTRUCTIONS = (
     "EverOS 是用户跨 agent、跨设备共用的长期记忆。会话开始调用 memory_profile 了解用户，"
-    "每条提问前的首次记忆检索调用 memory_search(method=agentic)，本轮同一问题已有充分hook注入时复用；"
+    "每条提问前的首次记忆检索默认调用 memory_search(method=agentic)，本轮同一问题已有充分hook注入时复用；"
+    "提示词 hook 默认仅在会话首轮自动使用 context，同会话后续常规提问仍走 agentic；"
+    "遇到上下文压缩或重置恢复、明显话题转向，或跨会话多跳追踪的复杂难题时，"
+    "由 agent 主动调用 memory_search(method=context) 检索一轮（调用 EverOS Cloud Context Retrieval，"
+    "默认180秒总预算，失败、未命中或自托管返回404/405/501时按轨道降级 agentic 或回退 hybrid，做法记忆直接路由 agentic）。"
     + recall.POLICY + "问「以前怎么做的」用 kind=practices。任务交付、用户纠错、偏好暴露、决策形成时调用 memory_remember"
     "（content 写结论、做了什么、证据；user_said 放用户原话；有hook给出的原生会话ID时传 conversation_id 并入当前会话缓冲）；"
     "排障或工具用法闭环时调用 "
@@ -59,8 +63,14 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "memory_search",
      "description": "按语义检索用户的长期记忆。kind=episodes 只查事件，practices 只查做法/经验，all 两者都查。"
-                    "每条用户消息首次检索默认 agentic，可显式选 hybrid，默认总预算180秒，可配置或按次修改。新线索、失败、历史决策缺口应继续定向补查；结果带ID与截断提示，memory_open可展开，"
-                    "检查首轮结果揭示的实体/旧决定/依赖，围绕未解问题定向二次搜索；保留证据链，充分覆盖或无新增时停止。失败或未命中按轨道回退hybrid。",
+                    "常规每条用户消息首次检索默认 agentic，可显式选 context 或 hybrid，默认总预算180秒，可配置或按次修改。"
+                    "method=context 调用 EverOS Cloud Context Retrieval（POST /api/v2/memory/context，用户事件轨道走 context，"
+                    "做法轨道并行走 agentic；kind=practices 时直接路由 agentic）；提示词 hook 仅在会话首轮自动走 context，"
+                    "同会话后续常规提问走 agentic；遇到上下文压缩或重置恢复、明显话题转向或跨会话多跳难题时，"
+                    "由 agent 主动调用 memory_search(method=\"context\")。新线索、失败、历史决策缺口应继续定向补查；"
+                    "结果带ID、[cited] 标记与截断提示，memory_open 可展开，"
+                    "检查首轮结果揭示的实体/旧决定/依赖，围绕未解问题定向二次搜索；保留证据链，充分覆盖或无新增时停止。"
+                    "失败、未命中或自托管返回 404/405/501 时按轨道降级 agentic 或回退 hybrid（硬配额熔断 quota_exceeded 不回退）。",
      "inputSchema": {"type": "object", "required": ["query"], "properties": {
          "query": {"type": "string", "minLength": 1, "description": "要核实的历史问题；用当前新线索和标识组织，不机械重复用户原话"},
          "context": {"type": "string", "maxLength": 500, "description": "当前任务、阶段、新实体或错误码；可与问题合并定向查询"},
@@ -69,11 +79,12 @@ TOOLS = [
                    "description": "每类记忆的召回上限：1–100；-1 交给服务端决定。输出仍受字数预算限制。",
                    "anyOf": [{"enum": [-1]}, {"type": "integer", "minimum": 1, "maximum": 100}]},
          "kind": {"type": "string", "enum": ["all", "episodes", "practices"], "default": "all"},
-         "method": {"type": "string", "enum": ["hybrid", "agentic"], "default": "agentic",
-                    "description": "每条用户消息首次检索默认 agentic；hybrid 可用于后续显式补查。"},
+         "method": {"type": "string", "enum": ["hybrid", "agentic", "context"], "default": "agentic",
+                    "description": "常规每条用户消息首次检索默认 agentic；context 用于 Cloud Context Retrieval"
+                                   "（压缩恢复、话题转向或跨会话多跳难题）；hybrid 可用于显式补查。"},
          "timeout": {"type": "number", "exclusiveMinimum": 0,
                      "description": "本次检索总预算（秒，含回退），优先于 EVEROS_AGENTIC_TIMEOUT；"
-                                    "不填时 agentic 默认180秒或采用配置，hybrid 沿用原预算。"}}}},
+                                    "不填时 agentic 与 context 默认180秒或采用配置，hybrid 沿用原预算。"}}}},
     {"name": "memory_open",
      "description": "按检索结果的ID读取本机记忆快照的未截断正文。摘要不足或需核实历史决策细节时使用；"
                     "返回来源、日期、分页位置，不代表原始聊天全文或实时事实。next_offset非空时可继续读。",
@@ -282,7 +293,7 @@ class Server:
         if name == "memory_profile":
             return core.profile_text(limit=8000, with_ids=True) or "（画像为空）"
         if name == "memory_search":
-            options = {"method": args.get("method", "agentic")}
+            options = {"method": args.get("method", "agentic"), "strict": True}
             if "timeout" in args:
                 options["budget"] = args["timeout"]
             for key in ("context", "session_id"):

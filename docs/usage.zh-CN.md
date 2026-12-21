@@ -44,7 +44,9 @@ EVEROS_API_VERSION=v2
 | `EVEROS_API_VERSION` | `v2` | API 版本；保留 `v1` 用于兼容 |
 | `EVEROS_READ_V1` | 关闭 | 设置为 `1`，合并旧版 v1 检索，并在 v2 模式下启用做法双写 |
 | `EVEROS_AGENT_ID` | `<user_id>_agent` | 各宿主共用的助手身份 |
-| `EVEROS_AGENTIC_TIMEOUT` | `180` | agentic 检索的总预算，单位为秒 |
+| `EVEROS_AGENTIC_TIMEOUT` | `180` | `agentic` 与 `context` 检索的总预算（含回退），单位为秒 |
+| `EVEROS_PROMPT_CONTEXT` | `1` | 设为 `0`（或 `false` / `off` / `no`）时，关闭提示词 hook 在会话首轮自动使用 `context`（首轮改为 `agentic`，不影响显式调用 `method="context"`） |
+| `EVEROS_PROMPT_FIRST_METHOD` | `context` | 提示词 hook 会话首轮默认检索方法：`context`（默认）、`agentic` 或 `hybrid`（`EVEROS_PROMPT_CONTEXT=0` 时覆盖为 `agentic`） |
 | `EVEROS_CASE_WAIT` | `30` | 做法 case 回读的最长等待秒数；从 0.10.0 起，只有 v2 add 返回 `extracted` 才轮询；`0` 关闭回读 |
 | `EVEROS_INJECT` | 开启 | 设置为 `0`，关闭自动注入 |
 | `EVEROS_PROFILE_CHARS` | `2500` | SessionStart 自动注入画像的字数上限（0.10.6+，按完整行截断） |
@@ -65,6 +67,7 @@ EVEROS_API_VERSION=v2
 everos search "What did we decide about the cache?"
 everos search "How did we diagnose the timeout?" --kind practices --top-k 10
 everos search "Earlier migration constraints" --method agentic --timeout 240
+everos search "Cross-session retry history" --method context
 everos search "That earlier timeout" --context "Now checking the retry policy"
 ```
 
@@ -73,12 +76,12 @@ everos search "That earlier timeout" --context "Now checking the retry policy"
 | Query | 1–500 个字符；包含空格的问题用引号括起 |
 | `--kind` | `all`（默认）、`episodes` 或 `practices` |
 | `--top-k` | 默认 `5`；接受 `1–100`，或用 `-1` 交给服务端决定 |
-| `--method` | `hybrid`（CLI 默认）或 `agentic` |
+| `--method` | `hybrid`（CLI 默认）、`agentic` 或 `context`（Cloud-only `/api/v2/memory/context` 检索用户事件，`--kind all` 时并行使用 `agentic` 检索做法，`--kind practices` 时直接走 `agentic` 并给出提示） |
 | `--timeout` | 正有限秒数；覆盖配置的预算 |
 | `--context` | 额外的任务线索，最多 500 个字符 |
 | `--session-id` | 可选的会话标识，用于本机检索上下文 |
 
-`top-k` 分别作用于每类记忆，因此合并结果可能超过该数量。用 `everos open em_... --offset 0 --limit 4000` 展开返回的 ID，将 `em_...` 替换为实际 ID，并沿返回的续读位置继续。这里读取的是检索结果在本机保存的快照，不是完整原始对话，也不保证内容仍是当前事实。换设备后，应重新检索以取得本机快照 ID。
+`top-k` 分别作用于每类记忆，因此合并结果可能超过该数量。Cloud `context` 检索命中的引用条目会展示 `[cited]` 标记。用 `everos open em_... --offset 0 --limit 4000` 展开返回的 ID，将 `em_...` 替换为实际 ID，并沿返回的续读位置继续（本机快照保留 `cited` 字段）。这里读取的是检索结果在本机保存的快照，不是完整原始对话，也不保证内容仍是当前事实。换设备后，应重新检索以取得本机快照 ID。
 
 Search 和 open 不写入远端记忆。Search 可以保存本机结果快照，但不会更新 hook 的会话去重账本。
 
@@ -134,15 +137,22 @@ everos flush --conversation-id NATIVE_SESSION_ID \
 
 在支持注入的宿主上，Bridge 会在画像前放一段简短的 EverOS 使用说明，引导 Agent 主动了解陌生概念、缩写、项目、系统、人物关系和任务背景，不必等用户明确要求回忆。
 
-说明给出具体路径：结合概念与当前任务调用 `memory_search(method="agentic")`，用 `memory_open` 展开不完整摘要，再沿一两条相关实体、历史决定或依赖定向补查。证据充分时复用，没有新增信息时停止，并将历史记忆与当前事实核对。
+说明给出具体路径：结合概念与当前任务调用 `memory_search(method="agentic")`（在会话首轮无注入、上下文压缩/重置恢复、话题转向或跨会话多跳难题时调用 `memory_search(method="context")`），优先用 `memory_open` 展开 `[cited]` 或不完整摘要，再沿一两条相关实体、历史决定或依赖定向补查。证据充分时复用，没有新增信息时停止，并将历史记忆与当前事实核对。
 
 说明是本机文本，不额外发起网络请求。空画像或读取失败时也能提供；失败会明确呈现，不会当成成功的空检索。说明按上下文和说明版本去重，上下文重置后重新提供。Kimi 在首条提问收到，MiMo 在首次可注入入口收到；首次提问的兜底会补齐漏收的 SessionStart。`EVEROS_INJECT=0` 会随自动注入一起关闭它。既有检索预算和记忆结果去重继续生效。
 
-## 检索超时
+## 检索超时与触发策略
 
-Hook 和 MCP `memory_search` 首次使用 `agentic`；独立 CLI 默认使用 `hybrid`。失败、超时或未命中时，可在同一截止时间内按来源回退到 hybrid。旧版 v1 查询始终使用 hybrid。
+提示词 hook **仅在会话首轮**自动使用 `context` 检索（Cloud-only `POST /api/v2/memory/context`，可通过 `EVEROS_PROMPT_CONTEXT` 与 `EVEROS_PROMPT_FIRST_METHOD` 配置），同会话后续常规提问仍自动使用 `agentic`。由于上下文压缩或重置恢复不重置轮次计数，恢复后、出现话题转向或遇到跨会话多跳难题时，由 agent 主动调用 `memory_search(method="context")` 查一轮。MCP `memory_search` 省略 `method` 时默认 `agentic`，并统一支持 `hybrid | agentic | context`（复用同一工具，避免与 `memory_context` 撞名）；独立 CLI `everos search` 默认使用 `hybrid`，支持 `--method agentic` 与 `--method context`。
 
-Agentic 的默认总预算是 180 秒。优先级依次为单次 MCP `timeout` / CLI `--timeout`、环境变量 `EVEROS_AGENTIC_TIMEOUT`、`config.env`、默认值。
+当 `method="context"` 时：
+
+- `kind="all"` 时，用户事件轨道（`v2u`）请求 Cloud `POST /api/v2/memory/context`（按 `ContextInput` 传 `user_id`、`query` 及可选 `app_id`、`project_id`、`top_k`、`include_profile`、`filters`、`method="context"`；禁止传 `agent_id`、`min_score` 或非 `"context"` 的 `method`），做法轨道（`v2a`）并行请求 `POST /api/v2/memory/search`（`method="agentic"`）；
+- `kind="practices"` 直接路由到 `v2a` 的 `agentic` 并给出提示；
+- 旧版 `v1` 始终使用 `hybrid`；
+- 失败、超时或未命中时，可在同一截止时间内按轨道回退到 `hybrid`：回退时必须显式切换路径至 `/api/v2/memory/search`、传 `method="hybrid"` 与 `EVEROS_MIN_SCORE`（并剥离 `app_id` 和 `project_id` 以防 HTTP 422）。自托管服务端对 `/api/v2/memory/context` 返回 HTTP 404/405/501 时，按轨道先降级 `agentic` 再回退 `hybrid` 并提示。`quota_exceeded` 硬配额熔断（`READ_PATHS` 已包含 `/api/v2/memory/context`）绝对不回退。
+
+`agentic` 与 `context` 的默认总预算均为 180 秒。优先级依次为单次 MCP `timeout` / CLI `--timeout`、环境变量 `EVEROS_AGENTIC_TIMEOUT`、`config.env`、默认值。
 
 宿主的外层超时必须大于该预算。增大长期预算配置后，重跑安装器以更新支持的宿主限制。Claude Code、Codex 插件和云端静态 hook 定义默认是 190 秒；将它们的检索预算调到 180 秒以上时，还需要增大 `UserPromptSubmit` 超时并重新审阅更新后的 hook。各宿主限制见[协议](../PROTOCOL.md)。
 

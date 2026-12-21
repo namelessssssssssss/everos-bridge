@@ -44,7 +44,9 @@ Replace the placeholders locally. Use unquoted values in `config.env` for compat
 | `EVEROS_API_VERSION` | `v2` | API version; `v1` is retained for compatibility |
 | `EVEROS_READ_V1` | Disabled | Set to `1` to merge legacy v1 reads and enable practice dual-write in v2 mode |
 | `EVEROS_AGENT_ID` | `<user_id>_agent` | Assistant identity shared across hosts |
-| `EVEROS_AGENTIC_TIMEOUT` | `180` | Total agentic retrieval budget, in seconds |
+| `EVEROS_AGENTIC_TIMEOUT` | `180` | Total retrieval budget for `agentic` and `context` search (including fallback), in seconds |
+| `EVEROS_PROMPT_CONTEXT` | `1` | Set to `0` (`false` / `off` / `no`) to disable automatic `context` retrieval on a session's first prompt turn in hooks (switches turn 1 to `agentic`; does not block explicit `method="context"`) |
+| `EVEROS_PROMPT_FIRST_METHOD` | `context` | First-turn prompt-hook retrieval method: `context` (default), `agentic`, or `hybrid` (overridden to `agentic` when `EVEROS_PROMPT_CONTEXT=0`) |
 | `EVEROS_CASE_WAIT` | `30` | Maximum practice-case readback wait, in seconds; from 0.10.0, polling runs only if the v2 add reports `extracted`; `0` disables it |
 | `EVEROS_INJECT` | Enabled | Set to `0` to disable automatic injection |
 | `EVEROS_PROFILE_CHARS` | `2500` | Character cap for automatic SessionStart profile injection (0.10.6+, truncated on complete line boundaries) |
@@ -65,6 +67,7 @@ The full installer creates `everos` under `~/.local/bin`. For command entry poin
 everos search "What did we decide about the cache?"
 everos search "How did we diagnose the timeout?" --kind practices --top-k 10
 everos search "Earlier migration constraints" --method agentic --timeout 240
+everos search "Cross-session retry history" --method context
 everos search "That earlier timeout" --context "Now checking the retry policy"
 ```
 
@@ -73,12 +76,12 @@ everos search "That earlier timeout" --context "Now checking the retry policy"
 | Query | 1–500 characters; quote queries containing spaces |
 | `--kind` | `all` (default), `episodes`, or `practices` |
 | `--top-k` | `5` by default; accepts `1–100` or `-1` for server selection |
-| `--method` | `hybrid` (CLI default) or `agentic` |
+| `--method` | `hybrid` (CLI default), `agentic`, or `context` (Cloud-only `/api/v2/memory/context` for user episodes, parallel `agentic` for `practices` under `--kind all`, direct `agentic` with notice under `--kind practices`) |
 | `--timeout` | Positive, finite seconds; overrides the configured budget |
 | `--context` | Additional task clues, up to 500 characters |
 | `--session-id` | Optional session identifier for local retrieval context |
 
-`top-k` applies per memory type, so combined results may exceed it. Expand a returned ID with `everos open em_... --offset 0 --limit 4000`, replacing `em_...` with the actual ID, then follow the returned continuation offset. These are locally saved snapshots of retrieved memories, not full original transcripts or guarantees of current truth. On another device, search again to obtain a local snapshot ID.
+`top-k` applies per memory type, so combined results may exceed it. Results returned from Cloud `context` retrieval surface `[cited]` for cited episodes. Expand a returned ID with `everos open em_... --offset 0 --limit 4000`, replacing `em_...` with the actual ID, then follow the returned continuation offset (local snapshots preserve `cited` when returned). These are locally saved snapshots of retrieved memories, not full original transcripts or guarantees of current truth. On another device, search again to obtain a local snapshot ID.
 
 Search and open do not write remote memories. Search can save local result snapshots; it does not update the hook's session deduplication ledger.
 
@@ -134,15 +137,22 @@ An acknowledged add can advance capture progress. A failed flush retains its pen
 
 On hosts with injection support, Bridge puts a short EverOS usage guide before the profile. It asks the agent to investigate unfamiliar concepts, abbreviations, projects, systems, relationships, and task background without waiting for an explicit request to remember.
 
-The guide gives an actionable path: combine the concept and current task in `memory_search(method="agentic")`, expand incomplete summaries with `memory_open`, then follow one or two relevant entities, decisions, or dependencies. Reuse sufficient evidence, stop when the branch adds nothing, and check historical memories against current facts.
+The guide gives an actionable path: combine the concept and current task in `memory_search(method="agentic")` (or `memory_search(method="context")` for a session's first turn without injection, compaction/reset recovery, a topic shift, or cross-session multi-hop hard questions), prioritize expanding `[cited]` or incomplete summaries with `memory_open`, then follow one or two relevant entities, decisions, or dependencies. Reuse sufficient evidence, stop when the branch adds nothing, and check historical memories against current facts.
 
 The guide is local text and adds no network request. It can appear with an empty profile or a read failure; failures are reported rather than treated as empty successful retrievals. It is deduplicated by context and guide version, and returns after a context reset. Kimi receives it on the first prompt; MiMo receives it at its first injection entry point. A first-prompt fallback covers a missed SessionStart. `EVEROS_INJECT=0` disables it together with automatic injection. Existing retrieval budgets and memory-result deduplication remain in effect.
 
-## Retrieval timeouts
+## Retrieval timeouts and trigger strategy
 
-Hooks and MCP `memory_search` start with `agentic`; the standalone CLI defaults to `hybrid`. Failure, timeout, or no matches can trigger per-source hybrid fallback within the same deadline. Legacy v1 queries always use hybrid.
+Prompt hooks automatically use `context` retrieval (`POST /api/v2/memory/context`, Cloud-only) on the **first prompt turn of a session** only (configurable via `EVEROS_PROMPT_CONTEXT` and `EVEROS_PROMPT_FIRST_METHOD`), and use `agentic` on subsequent regular turns in the same session. Because compaction or reset recovery does not reset the turn counter, the agent proactively calls `memory_search(method="context")` for one round after compaction/reset recovery, on a topic shift, or for cross-session multi-hop hard questions. MCP `memory_search` defaults to `agentic` when `method` is omitted and accepts `hybrid | agentic | context` (reusing the same tool without colliding with `memory_context`); the standalone CLI `everos search` defaults to `hybrid` and supports `--method agentic` and `--method context`.
 
-The default total agentic budget is 180 seconds. Precedence is per-call MCP `timeout` / CLI `--timeout`, then `EVEROS_AGENTIC_TIMEOUT` in the environment, then `config.env`, then the default.
+For `method="context"`:
+
+- `kind="all"` routes user episodes (`v2u`) to Cloud `POST /api/v2/memory/context` (`user_id`, `query`, optional `app_id`, `project_id`, `top_k`, `include_profile`, `filters`, `method="context"`; never sending `agent_id`, `min_score`, or any non-`"context"` `method`) in parallel with `practices` (`v2a`) on `POST /api/v2/memory/search` (`method="agentic"`).
+- `kind="practices"` routes directly to `v2a` `agentic` with a notice.
+- Legacy `v1` always uses `hybrid`.
+- Failure, timeout, or no matches can trigger per-source `hybrid` fallback within the same deadline, explicitly switching the path to `/api/v2/memory/search` with `method="hybrid"` and `EVEROS_MIN_SCORE` (stripping `app_id` and `project_id` to prevent HTTP 422). Self-hosted servers returning HTTP 404, 405, or 501 on `/api/v2/memory/context` degrade `v2u` by track (`agentic`, then `hybrid` with notices). `quota_exceeded` hard quota errors (`READ_PATHS` includes `/api/v2/memory/context`) never fall back.
+
+The default total budget for both `agentic` and `context` is 180 seconds. Precedence is per-call MCP `timeout` / CLI `--timeout`, then `EVEROS_AGENTIC_TIMEOUT` in the environment, then `config.env`, then the default.
 
 The host's outer timeout must exceed this budget. After increasing the persistent budget, rerun the installer to update supported host limits. Claude Code, Codex plugin, and cloud static hook definitions default to 190 seconds; increasing their retrieval budget beyond 180 seconds also requires increasing the `UserPromptSubmit` timeout and reviewing updated hooks. See [the protocol](../PROTOCOL.md) for host-specific limits.
 

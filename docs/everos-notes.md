@@ -102,7 +102,8 @@ Cloud 上的情况：
 - v2 `get` 的返回里同时有 `episodes`、`profiles`、`agent_cases`、`agent_skills` 几个列表键。要按 `memory_type` 取对应的键，不能取第一个列表。
 - v2 `get` 支持 `filters`，字段有 `session_id`、`sender_id`、`timestamp`、`parent_id`、`parent_type`、`tag`。运算符有 `eq`、`ne`、`gt`、`gte`、`lt`、`lte`、`in`，可以嵌套 AND 和 OR。`user_id`、`agent_id` 不能放进 filters，否则返回 422。排序用 `sort_by=timestamp` 加 `sort_order`。
 - v1 `get` 的 `memory_type` 用 `episodic_memory`、`agent_case`、`agent_skill`、`profile`。`agent_memory` 只在 search 的 `memory_types` 里有效，用在 get 上返回 422。
-- 不同检索方法的得分不能直接比较。agentic 不发送 `min_score`，回退到 hybrid 后才恢复门槛。
+- 不同检索方法的得分不能直接比较。`context` 与 `agentic` 不发送 `min_score`，回退到 `hybrid` 后才恢复门槛（回退须显式切换路径到 `/api/v2/memory/search` 并剥离 `app_id`/`project_id`）。
+- Cloud-only `POST /api/v2/memory/context`（`ContextInput`）：必填 `user_id`、`query`（≤500 字），可选 `app_id`、`project_id`、`top_k`（`-1` 或 `1..100`）、`include_profile`、`filters`、`method`（仅允许 `"context"`）。禁止向 `/api/v2/memory/context` 发送 `agent_id`、`min_score` 或非 `"context"` 的 `method`，否则会触发 HTTP 422。响应遵循 `SearchData`，其中 `episodes[].cited` 为可选布尔值，Bridge 展示 `[cited]` 并在 `memory_open` 快照中保留 `cited`。自托管服务返回 HTTP 404/405/501 时，`v2u` 自动降级为 `/api/v2/memory/search`（`agentic`，剥离 `app_id`/`project_id`）再视情况回退 `hybrid`。
 - `top_k` 接受 `-1` 或 `1–100`。
 
 ## 6. 删除与测试空间
@@ -127,7 +128,7 @@ Cloud 上的情况：
 - Cloud 按 MemCell / MCU 计费，大约 10 条消息算 1 个；服务端在连续 `session_id` 内按语义边界自动切分 MemCell。避免每次 `memory_remember` 或每个本地 `.md` 文件新建仅含 2 条消息的独立 `session_id`（否则每 2 条消息在闲置切段时都会单独消耗 1 个 MemCell，且与自动采集同轮双写会重复计费）；唯独 `memory_record_practice` 需要独立轨迹 `session_id`，因为 `AgentCaseExtractor` 每个 MemCell 最多生成一条做法 case。
 - **Bridge 的省额度写入分层（0.10.4+）**：默认 `EVEROS_WRITE_MODE=eco` 在所有宿主统一跳过无用户消息会话、`<heartbeat>` 定时巡检轮次与 `<external_codex_apps_*>` 外部页面转储，对背景对话原文做代码块/表格/本地链接脱水与首尾裁剪，合并唤醒续写 `Stop` 与同轮 `memory_remember` 重复尾巴，并用 `EVEROS_DAILY_WRITE_BUDGET`（默认每日 40 批自动 `add`）提供超限自动降级 `curated` 的软护栏，同时保持显式结构化写工具与全部读侧检索零损不变。
 - bridge 把一次 add 拆成不超过约 250 KB、400 条消息的批次；单条超过 2 万字的粘贴会被截断。
-- MCP 客户端的外层超时要大于实际等待。agentic 检索默认最多 180 秒；写做法时回读默认最多 30 秒，叠加在写入耗时之上。
+- MCP 客户端的外层超时要大于实际等待。`agentic` 与 `context` 检索默认总预算均为 180 秒（`EVEROS_AGENTIC_TIMEOUT`），且 `/api/v2/memory/context` 已纳入 `READ_PATHS` 受 `retrieval` 配额熔断保护（`quota_exceeded` 绝对不回退）；写做法时回读默认最多 30 秒，叠加在写入耗时之上。
 
 ### 硬配额与短时429
 
