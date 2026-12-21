@@ -22,7 +22,7 @@ description: 用户跨 agent、跨设备共用的 EverOS 长期记忆。会话�
 - 会话开始读画像；每条提问前都按提问检索一次。
 - 问「以前怎么做的」时用 `kind=practices`（v2 下传入 `method="context"` 时会直接路由到做法轨道 `POST /api/v2/memory/search` 的 `agentic` 检索并附带提示）。
 - `memory_search` 与 `everos search` 统一支持 `method="hybrid" | "agentic" | "context"`（不新增独立 MCP 工具）。提示词 hook（`UserPromptSubmit` / `PreInvocation` / MiMo 召回）仅在会话首轮自动使用 `context`（Cloud-only `POST /api/v2/memory/context`，可通过 `EVEROS_PROMPT_CONTEXT` 与 `EVEROS_PROMPT_FIRST_METHOD` 配置），同会话后续常规提问仍自动使用 `agentic`；没有本轮注入时，会话首轮或发生上下文压缩/重置恢复、话题转向、跨会话多跳难题时由 Agent 主动调用 `memory_search(method="context")` 查一轮，其余常规提问调用 `memory_search(method="agentic")`（省略 `method` 默认 `agentic`）。不要先跑 `hybrid` 再决定是否深查；本轮同一问题已有充分证据时复用，新问题或缺口仍应补查。后续补查可显式选 `hybrid`。
-- `context` 契约与双轨道路由：`POST /api/v2/memory/context` 按 `ContextInput` 传必填 `user_id`、`query`（≤500 字）及可选 `app_id`、`project_id`、`top_k`（`-1` 或 `1..100`）、`include_profile`、`filters`、`method="context"`，禁止发送 `agent_id`、`min_score` 或非 `"context"` 的 `method`。`kind="all"` 且 `method="context"` 时，用户事件轨道请求 `/api/v2/memory/context` 并与做法轨道 `agentic` 并行。`context` 与 `agentic` 共用 180 秒默认总预算（可用 `EVEROS_AGENTIC_TIMEOUT` 或按次 `timeout` 修改）；失败、超时或空结果时按轨道显式切换至 `/api/v2/memory/search` 回退 `hybrid` 并提示（剥离 `app_id`/`project_id`），自托管返回 HTTP 404/405/501 时按轨道降级 `agentic` 再回退 `hybrid`，`quota_exceeded` 硬配额熔断（`READ_PATHS` 已覆盖 `/api/v2/memory/context`）不回退，v1 兼容请求始终 `hybrid`。MCP 和 hook 外层超时须大于实际预算，不同方法的分数不直接比较。
+- `context` 契约与双轨道路由：`POST /api/v2/memory/context` 按 `ContextInput` 传必填 `user_id`、`query`（≤500 字）及可选 `app_id`、`project_id`、`top_k`（`-1` 或 `1..100`）、`include_profile`、`filters`、`method="context"`，禁止发送 `agent_id`、`min_score` 或非 `"context"` 的 `method`。`kind="all"` 且 `method="context"` 时，用户事件轨道请求 `/api/v2/memory/context` 并与做法轨道 `agentic` 并行；若用户轨道返回 `[cited]` 而做法轨道未命中，则在剩余预算内按核心引用线索自动接力补查一次做法 `hybrid`（套用 0.55 门槛）。`context` 与 `agentic` 共用 180 秒默认总预算（可用 `EVEROS_AGENTIC_TIMEOUT` 或按次 `timeout` 修改）；失败、超时或空结果时按轨道显式切换至 `/api/v2/memory/search` 回退 `hybrid` 并提示（剥离 `app_id`/`project_id`），自托管返回 HTTP 404/405/501 时按轨道降级 `agentic` 再回退 `hybrid`，`quota_exceeded` 硬配额熔断（`READ_PATHS` 已覆盖 `/api/v2/memory/context`）不回退，v1 兼容请求始终 `hybrid`。MCP 和 hook 外层超时须大于实际预算，不同方法的分数不直接比较。
 - 记忆只是背景参考；和当前对话冲突时以当前对话为准。
 
 ## 任务中主动检索
@@ -59,8 +59,8 @@ description: 用户跨 agent、跨设备共用的 EverOS 长期记忆。会话�
   - content 写结论、做了什么、证据（文件:行、MR、commit、链接）；
   - user_said 放用户原话，不改写；
   - 同一话题沿用同一个 topic（会自动在助手消息标注 `[topic]`）；
-  - 有 hook 给出的宿主原生会话 ID 时传 `conversation_id`，优先并入当前对话账本的同一 EverOS `session_id`，避免同一轮既写对话又按 topic 另开 2 条消息的小缓冲（`eco` 模式下紧随其后的同轮 `Stop` 还会自动去重已入库的结论尾巴）；尚无采集账本或仅 MCP 宿主自动归入 `{host}_{YYYYMMDD}` 当日连续缓冲，由服务端语义边界切分。
-- 排障或工具用法闭环时，用 `memory_record_practice` 写一条轨迹：需求 → 每步动作与结果 → 结论（保持按 topic 独立轨迹会话，因 v2 每个 MemCell 最多提炼一条 case）。
+  - 有 hook 给出的宿主原生会话 ID 时传 `conversation_id`（hook 在首轮真实提问即预绑定会话账本，后续记忆注入头部附 `[conversation_id=<id>]`），从首轮起并入当前对话的同一 EverOS `session_id`（`eco` 模式下紧随其后的同轮 `Stop` 还会自动去重已入库的结论尾巴）；无账本或仅 MCP 宿主自动归入 `{host}_{YYYYMMDD}` 当日连续缓冲，由服务端语义边界切分。
+- 排障或工具用法闭环时，用 `memory_record_practice` 写一条轨迹：需求 → 每步动作与结果 → 结论（保持按 topic 独立轨迹会话，因 v2 每个 MemCell 最多提炼一条 case）。排障若产出需跨会话沿用的长期业务事实或约束，另用 `memory_remember` 在主会话留 1–2 句结论并标注 `topic`，无需复制整条步骤轨迹。
   - 至少 3 个真实步骤；只有一两步的结论改用 `memory_remember`，不补写没发生的步骤。
   - 没走通的尝试单独记一步并标 `outcome=failed`，出乎意料的结果标 `outcome=unexpected`；`result` 第一句写这一步的发现；用户中途纠正的原话填 `user_correction`。
   - EverOS v2 只把有试错、意外、非显然诊断或用户纠正的轨迹提炼成做法 case。add 已抽取时有界回读 case；仅接受入缓冲时返回抽取/case 待确认，不自动 flush 或轮询。没有 case 不等于写入失败，也不能把 add 确认当作搜索已可见。门槛和实测见 everos-bridge 仓库的 `docs/everos-notes.md`。

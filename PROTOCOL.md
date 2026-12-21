@@ -73,8 +73,8 @@
   - content 写结论、做了什么、证据（文件:行、MR、commit、链接、logid）；
   - user_said 放用户原话，不改写；提供 `user_said` 时助手消息自动前置 `[topic]` 保留主题线索；
   - 同一话题沿用同一个 topic；
-  - 有 hook 给出的宿主原生会话 ID（或 Doubao `dw_<会话id>`）时传 `conversation_id`：若本机已有该对话采集账本，则在会话锁下写入同一 `everos_session_id` 并更新 `pending`（不改写读取偏移），避免同一轮手工记结论与 Stop 自动采集双写两个 `session_id`；尚无采集账本或仅 MCP 宿主归入 `<host>_<YYYYMMDD>` 当日连续缓冲。
-- `memory_record_practice(topic, task, steps, conclusion)`：排障或工具用法闭环时写一条做法轨迹。
+  - 有 hook 给出的宿主原生会话 ID（或 Doubao `dw_<会话id>`）时传 `conversation_id`：hook 在首轮真实提问即预绑定确定性 `everos_session_id` 到本地会话账本（不提前置 `has_user=True` 或发网络请求，后续轮次的记忆注入头部附 `[conversation_id=<id>]` 便于长对话复用），使首轮及后续 `memory_remember` 均在会话锁下写入同一 `everos_session_id` 并更新 `pending`（不改写读取偏移，且首轮 `Stop` 立即生效 `eco` 同轮去重）；尚无采集账本或仅 MCP 宿主归入 `<host>_<YYYYMMDD>` 当日连续缓冲。
+- `memory_record_practice(topic, task, steps, conclusion)`：排障或工具用法闭环时写一条做法轨迹（保持 `agent_<YYYYMMDD>_<topic>` 独立轨迹会话，排障若产出需跨会话沿用的长期业务事实或约束，另用 `memory_remember` 在主会话留 1–2 句结论并标注 `topic`，无需复制步骤）。
   - 至少 3 个真实步骤，写入前校验。只有一两步的结论改用 `memory_remember`，不补写没发生的步骤。
   - 走错的路、失败的尝试单独记一步，标 `outcome=failed`；出乎意料的结果标 `outcome=unexpected`。`result` 第一句写这一步的发现。
   - 用户中途纠正或改向时，原话填进那一步的 `user_correction`，作为独立的用户消息写入，不改写。
@@ -89,7 +89,7 @@
 - 服务端明确返回 `quota_exceeded` 和已识别的 `quota_type` 时，保留白名单诊断字段（额度类型、有限数值余额），向 hook、MCP 和 CLI 说明硬配额拒绝；不把服务端自由文本、请求正文、身份或凭据写入诊断日志。
 - MCU 与检索调用额度分别熔断。状态按后端和凭据的不可逆摘要保存在本机 `state/quotas/`，同一数据根的各宿主、hook 与 MCP 进程共享；MCU 耗尽不会关闭检索。普通速率429和无法识别的错误保持原有处理方式。
 - 首次确认硬配额后暂停对应请求15分钟；并发恢复时仅允许一个带租约的探测请求，正常流量不串行化。失败保留暂停，成功才清除该次探测的熔断，迟到结果不得清除更新的拒绝。
-- 每日自动采集软预算（`EVEROS_DAILY_WRITE_BUDGET`，默认 `40` 批/日，`0` 关闭）：按后端、凭据与 `user_id` 的不可逆摘要在 `state/quotas/<digest>-daily.json`（权限 `0600`，不含明文凭据或身份，按东八区自然日切换）统计当日自动背景 `add` 批次数。达到上限后当日剩余时间自动将背景采集降级为 `curated`（写一条结构化 `write_budget_downgraded` 日志；本地记忆同步保留未同步文件的游标待次日继续），但绝不阻断 `memory_remember`、`memory_record_practice`、`memory_fix_profile` 或 `memory_flush`。`everos quota status` 与 `hook.py --doctor` 只读展示当前 `write_mode` 及当日预算用量。
+- 每日自动采集软预算（`EVEROS_DAILY_WRITE_BUDGET`，默认 `120` 批/日，`0` 关闭）：按后端、凭据与 `user_id` 的不可逆摘要在 `state/quotas/<digest>-daily.json`（权限 `0600`，不含明文凭据或身份，按东八区自然日切换）统计当日自动背景 `add` 批次数。达到上限后当日剩余时间自动将背景采集降级为 `curated`（写一条结构化 `write_budget_downgraded` 日志；本地记忆同步保留未同步文件的游标待次日继续），但绝不阻断 `memory_remember`、`memory_record_practice`、`memory_fix_profile` 或 `memory_flush`。`everos quota status` 与 `hook.py --doctor` 只读展示当前 `write_mode` 及当日预算用量。
 - `everos quota status` 只读查看本机熔断与每日写侧预算；充值/续期后可执行 `everos quota retry --resource mcu`（或 `retrieval`），允许下一次相关请求单次验证，不直接发网络请求，不表示云端额度已恢复。
 - 自动采集在源数据校验通过后、首次网络写入前保存会话定位信息；add失败不推进偏移，flush失败保留pending。保留的原文和游标可用于有界补写；普通或强制`sweep`只补旧 v1 flush 与本地记忆同步，不自动 flush v2，也不会重放所有未发送的原文。手工工具仍明确返回失败，不能把失败当作已经保存。
 - 缓存熔断造成的重复hook/MCP及内部flush错误不刷相同日志；MCP仍返回明确失败。做法聚合异常保留各版本失败来源，仅在所有尝试均为缓存拒绝且没有确认任何add时抑制日志，混合失败和部分成功继续可见。
@@ -138,7 +138,7 @@
 - **统一入口、Cloud Context Retrieval 契约与触发策略**：
   - **复用入口**：统一复用 `memory_search`（MCP）和 `everos search`（CLI），将 `method` 枚举扩展为 `hybrid | agentic | context`，不新增独立 MCP 工具（避免与本机上下文工具 `memory_context` 撞名）。
   - **Cloud Context Retrieval 接口（`POST /api/v2/memory/context`，仅云端支持）**：按 `ContextInput` 构造请求体：必填 `user_id`、`query`（去除首尾空白并截断至 500 字）；可选 `app_id`、`project_id`、`top_k`（`-1` 或 `1..100`）、`include_profile`、`filters`、`method`（仅允许 `"context"`）。禁止向 `/api/v2/memory/context` 发送 `agent_id`、`min_score` 或非 `"context"` 的 `method`。响应按 `SearchData` 校验，解析并透传 `episodes[].cited`（输出展示 `[cited]` 标记，并加入 `recall.py` 的 `snapshot()` 白名单供 `memory_open` 核验）。
-  - **双轨道分流**：`kind="all"` 且 `method="context"` 时，用户事件轨道（`v2u`）请求 `POST /api/v2/memory/context`，做法轨道（`v2a`）并行请求 `POST /api/v2/memory/search`（`method="agentic"`）；`kind="episodes"` 且 `method="context"` 时请求 `POST /api/v2/memory/context`；`kind="practices"` 且 `method="context"` 时直接路由到 `v2a` 的 `agentic` 并给出明确提示；v1 轨道始终使用 `/api/v1/memories/search`（`method="hybrid"`），仅 v1 模式请求 `context` 或 `agentic` 时提示降级。
+  - **双轨道分流与 `[cited]` 做法接力**：`kind="all"` 且 `method="context"` 时，用户事件轨道（`v2u`）请求 `POST /api/v2/memory/context`，做法轨道（`v2a`）并行请求 `POST /api/v2/memory/search`（`method="agentic"`）；若 `v2u` 返回 `cited=True` 条目而 `v2a` 无有效命中（且未触发 `quota_exceeded`），则在剩余预算内按 `[cited]` 线索自动执行一次 `v2a` `hybrid` 接力检索（套用 0.55 门槛，命中才合并并提示）；`kind="episodes"` 且 `method="context"` 时请求 `POST /api/v2/memory/context`；`kind="practices"` 且 `method="context"` 时直接路由到 `v2a` 的 `agentic` 并给出明确提示；v1 轨道始终使用 `/api/v1/memories/search`（`method="hybrid"`），仅 v1 模式请求 `context` 或 `agentic` 时提示降级。
   - **触发策略**：所有提示词 hook（`UserPromptSubmit`、`PreInvocation`、`--mimo-recall`）**仅在会话首轮**自动使用 `context`（可通过 `EVEROS_PROMPT_CONTEXT` 默认 `1` 与 `EVEROS_PROMPT_FIRST_METHOD` 默认 `context` 控制），同会话后续常规提问仍自动使用 `agentic`。上下文压缩或重置恢复后（如 `compact`、`resume`、`CHECKPOINT`、`memory_context(stage="recover")`，均不重置已发生轮次计数 `turns`）、以及后续 Agent 判断发生话题转向或遇到跨会话多跳难题时，由 Agent 主动调用 `memory_search(method="context")` 查一轮。没有 hook 的宿主由 Agent 在会话首轮以及压缩/重置恢复、话题转向或跨会话多跳难题时主动调用 `memory_search(method="context")`，同会话后续常规提问首次检索调用 `memory_search(method="agentic")`（MCP 省略 `method` 默认 `agentic`）。后续定向补查可按需使用 `agentic` 或显式选 `hybrid`；不得先跑 `hybrid` 再决定是否深查。独立只读 CLI `everos search` 保留默认 `hybrid`，支持 `--method agentic` 与 `--method context`。不默认开启 `enable_llm_rerank`。
 - **深检索预算与回退**：自动 hook / MCP / CLI 的 `context` 与 `agentic` 共用默认 180 秒总预算（`EVEROS_AGENTIC_TIMEOUT`，环境变量优先于 `config.env`，可用 MCP `timeout` / CLI `--timeout` 按次覆盖；值须为正有限秒数）。默认先给主阶段约 150 秒、为 `hybrid` 回退保留至多 30 秒，不能在总预算之外再等待。
   - **自托管降级**：当 `v2u` 请求 `/api/v2/memory/context` 返回 HTTP `404`、`405` 或 `501` 时，自动按轨道降级为 `/api/v2/memory/search`（`method="agentic"`，显式剥离 `app_id`、`project_id` 和 `min_score`）并给出提示；若降级后仍失败或未命中，再继续走 `hybrid` 回退并提示。
@@ -183,7 +183,7 @@ MCP子进程可能过滤父进程环境，安装器在各客户端支持的env/e
 | `EVEROS_CASE_WAIT` | v2 add 已抽取时回读做法 case 的最长等待（秒），从 v2 写完开始计，默认 30，上限 150，`0` 关闭回读；非法值按默认处理 |
 | `EVEROS_OWNER_ALIASES` | botmux 邮箱前缀别名 |
 | `EVEROS_WRITE_MODE` | 写侧模式：`eco`（默认省额度）、`full`（全量原文）、`curated`（仅显式结构化写工具）、`off`（关闭全部写入）；非法值在安装器与 `--doctor` 明确报错 |
-| `EVEROS_DAILY_WRITE_BUDGET` | 每日自动背景 `add` 软上限（按东八区自然日计批次数），默认 `40`，`0` 不限制；超限仅将当日自动背景采集降级为 `curated`，不影响显式写工具 |
+| `EVEROS_DAILY_WRITE_BUDGET` | 每日自动背景 `add` 软上限（按东八区自然日计批次数），默认 `120`，`0` 不限制；超限仅将当日自动背景采集降级为 `curated`，不影响显式写工具 |
 | `EVEROS_ECO_ASSISTANT_CHARS` / `EVEROS_ECO_USER_CHARS` | `eco` 模式下自动采集单条助手回复 / 用户消息的首尾保留字数上限，默认 `1200` / `4000` |
 | `EVEROS_INJECT=0` / `EVEROS_WRITE=0` | 关闭读侧自动注入 / 所有写侧入库（`EVEROS_WRITE=0` 优先等价于 `EVEROS_WRITE_MODE=off`，包括 MCP、flush、画像编辑、本地记忆同步） |
 | `EVEROS_HOST` | hook 命令里显式指定宿主（如 `kimi_desktop`），桌面端 payload 没有 `client_type`，靠它区分 |

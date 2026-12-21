@@ -9,7 +9,7 @@
   EVEROS_OWNER_ALIASES  botmux <sender> 邮箱前缀命中即视为 owner，逗号分隔
   EVEROS_INJECT=0       关闭读侧注入；EVEROS_WRITE=0 关闭写侧（等价于 EVEROS_WRITE_MODE=off）
   EVEROS_WRITE_MODE     写侧模式：eco（默认省额度）| full | curated | off
-  EVEROS_DAILY_WRITE_BUDGET 每日自动采集软预算（CST 自然日自动 add 批次数，默认 40；0 关闭上限），超限自动降级 curated
+  EVEROS_DAILY_WRITE_BUDGET 每日自动采集软预算（CST 自然日自动 add 批次数，默认 120；0 关闭上限），超限自动降级 curated
   EVEROS_ECO_ASSISTANT_CHARS eco 模式单条助手回复保留字数上限（首尾保留，默认 1200）
   EVEROS_ECO_USER_CHARS      eco 模式单条用户消息保留字数上限（默认 4000）
   EVEROS_API_VERSION    v2（默认）或 v1；v1 即将退役，只为回退保留
@@ -1109,6 +1109,36 @@ def _has_search_hits(name: str, data: dict) -> bool:
         _recall_text(row, "name", "description", "：") for row in data.get("agent_skills") or [])
 
 
+def _has_qualified_practice_hits(data: dict, min_score: float = AGENT_MIN_SCORE) -> bool:
+    return any(
+        float(row.get("score") or 0) >= min_score and _recall_text(row, "task_intent", "key_insight", " → ")
+        for row in data.get("agent_cases") or []
+    ) or any(
+        float(row.get("score") or 0) >= min_score and _recall_text(row, "name", "description", "：")
+        for row in data.get("agent_skills") or []
+    )
+
+
+def _practice_relay_query(query: str, cited_episodes: list[dict]) -> str:
+    """Extract compact entity/clue terms from context-cited episodes for a bounded practice hybrid relay."""
+    clues: list[str] = []
+    seen_norm: set[str] = {re.sub(r"\s+", "", query).lower()[:80]}
+    for ep in cited_episodes[:2]:
+        for field in ("subject", "summary"):
+            val = re.sub(r"\s+", " ", str(ep.get(field) or "")).strip()
+            if not val:
+                continue
+            norm = re.sub(r"\s+", "", val).lower()[:80]
+            if norm and norm not in seen_norm:
+                seen_norm.add(norm)
+                clues.append(val[:180])
+                break
+    if not clues:
+        return ""
+    joined = f"{query} | {' ; '.join(clues)}" if query else " ; ".join(clues)
+    return joined[:500].strip()
+
+
 def search_items(query: str, top_k: int = 5, kind: str = "all", include_profile: bool = False,
                  budget: float | None = None, v1_episodes: int | None = None,
                  method: str = "hybrid", notices: list[str] | None = None, strict: bool = False,
@@ -1183,6 +1213,28 @@ def search_items(query: str, top_k: int = 5, kind: str = "all", include_profile:
     else:
         results = _read_jobs(jobs, max(0.0, min(total_budget, deadline - time.monotonic())))
     raise_read_quota_if_no_success(results)
+    if (deep and method == "context" and kind == "all" and "v2u" in results and "v2a" in jobs
+            and getattr(results, "failures", {}).get("v2a", {}).get("code") != "quota_exceeded"):
+        v2a_has_hits = (_has_search_hits("v2a", results.get("v2a") or {})
+                        if agent_method == "agentic"
+                        else _has_qualified_practice_hits(results.get("v2a") or {}))
+        if not v2a_has_hits:
+            cited_eps = [ep for ep in (results["v2u"].get("episodes") or []) if ep.get("cited") is True]
+            relay_q = _practice_relay_query(q, cited_eps)
+            relay_budget = min(READ_TIMEOUT, total_budget, deadline - time.monotonic())
+            if relay_q and relay_budget > 0.5:
+                relay = _read_jobs(
+                    {"v2a": ("/api/v2/memory/search", {
+                        "query": relay_q, "agent_id": agent_id(), "method": "hybrid", "top_k": k,
+                    })},
+                    relay_budget,
+                    operation="context_practice_relay",
+                )
+                if "v2a" in relay and _has_qualified_practice_hits(relay["v2a"]):
+                    results["v2a"] = relay["v2a"]
+                    getattr(results, "failures", {}).pop("v2a", None)
+                    agent_method = "hybrid"
+                    notes.append("（已结合 context 核心引用线索接力补查做法记忆。）")
     if (method in ("agentic", "context") or strict) and jobs and not results:
         raise APIResponseError("记忆检索失败或超时，未获得任何成功轨道；请重试。")
     if strict and results:
@@ -1407,6 +1459,48 @@ def _conversation_ledger_path(conversation_id: str) -> Path | None:
     return None
 
 
+def ensure_session_binding(conversation_id: str, host: str = "", cwd: str = "", title: str = "") -> str | None:
+    """Pre-bind a deterministic everos_session_id on Turn-1 prompt so Turn-1 memory_remember coalesces with Stop."""
+    if write_mode() == "off" or not ready() or not conversation_id:
+        return None
+    if (not isinstance(conversation_id, str)
+            or not re.fullmatch(r"[\w.-]{1,160}", conversation_id)
+            or conversation_id in (".", "..")):
+        raise ValueError("conversation_id 不是有效的本机会话标识")
+    sp = SESS_DIR / f"{conversation_id}.json"
+    if sp.is_symlink():
+        raise ValueError("会话账本路径不能是符号链接")
+    if sp.is_file():
+        existing = str(load_state(sp).get("everos_session_id") or "")
+        if existing:
+            return existing
+    SESS_DIR.mkdir(parents=True, exist_ok=True)
+    with open(sp.with_suffix(".lock"), "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        st = load_state(sp)
+        existing = str(st.get("everos_session_id") or "")
+        if existing:
+            return existing
+        if st.get("identity") not in (None, _write_identity()):
+            return None
+        resolved_host = host or "claude_code"
+        everos_sid = session_name([], resolved_host, cwd, conversation_id.removeprefix("session_"), title)
+        st.update(
+            claude_session_id=conversation_id,
+            host=resolved_host,
+            cwd=cwd,
+            everos_session_id=everos_sid,
+            api=version(),
+            identity=_write_identity(),
+            offset=int(st.get("offset", 0)),
+            writes=int(st.get("writes", 0)),
+            messages=int(st.get("messages", 0)),
+            prebound=True,
+        )
+        save_state(sp, st)
+        return everos_sid
+
+
 def flush_memory(reason: str, session_id: str = "", conversation_id: str = "",
                  api_version: str | None = None, kind: str = "episodes") -> str:
     """Explicit extraction of one backend session or an already captured conversation.
@@ -1444,6 +1538,9 @@ def flush_memory(reason: str, session_id: str = "", conversation_id: str = "",
                 raise ValueError("该会话没有所选 API 版本的已确认写入")
             if not session_id or len(session_id) > 128:
                 raise ValueError("会话账本缺少有效的 EverOS session_id")
+            if (st.get("prebound") and st.get("writes", 0) == 0 and st.get("messages", 0) == 0
+                    and not st.get("pending") and not deferred):
+                raise ValueError("该对话尚无已写入的消息；不能 flush 尚未写入的会话")
             if ver == st.get("api", "v1") and not st.get("pending") and ver not in deferred:
                 return f"{session_id}: api={ver}; 无待确认写入；未发送 flush。未采集文本不在本次范围内。"
             result = flush(session_id, ver=ver)
@@ -2300,7 +2397,7 @@ def write_turns(payload: dict) -> None:
         offset = 0 if path_changed else int(st.get("offset", 0))
         entries, new_offset = read_new_entries(tpath, offset)
         head = None
-        if st.get("everos_session_id"):
+        if st.get("everos_session_id") and not st.get("prebound"):
             host = st.get("host") or "claude_code"
         else:
             head, _ = read_new_entries(tpath, 0) if offset else (entries, 0)
@@ -2321,6 +2418,16 @@ def write_turns(payload: dict) -> None:
                       everos_session_id=session_name(head, host, cwd,
                                                      sid.removeprefix("session_"), str(payload.get("session_title") or
                                                      payload.get("thread_name") or payload.get("session_name") or "")))
+        elif st.get("prebound"):
+            if st.get("writes", 0) == 0 and not st.get("pending") and not st.get("deferred_flush"):
+                if head is None:
+                    head, _ = read_new_entries(tpath, 0) if offset else (entries, 0)
+                st["everos_session_id"] = session_name(
+                    head, host, cwd or str(st.get("cwd") or ""), sid.removeprefix("session_"),
+                    str(payload.get("session_title") or payload.get("thread_name") or payload.get("session_name") or ""),
+                )
+            st.update(claude_session_id=sid, host=host, cwd=cwd or str(st.get("cwd") or ""), transcript_path=str(tpath))
+            st.pop("prebound", None)
         prepare_session_version(st, sp)
         if session_has_user:
             st["has_user"] = True
@@ -2393,6 +2500,13 @@ def write_mimo_turns(payload: dict) -> None:
         if not st.get("everos_session_id"):
             st.update(claude_session_id=sid, host=host, cwd=cwd,
                       everos_session_id=session_name([], host, cwd, sid.removeprefix("session_"), title))
+        elif st.get("prebound"):
+            if st.get("writes", 0) == 0 and not st.get("pending") and not st.get("deferred_flush"):
+                st["everos_session_id"] = session_name(
+                    [], host, cwd or str(st.get("cwd") or ""), sid.removeprefix("session_"), title,
+                )
+            st.update(claude_session_id=sid, host=host, cwd=cwd or str(st.get("cwd") or ""))
+            st.pop("prebound", None)
         prepare_session_version(st, sp)
         if session_has_user:
             st["has_user"] = True

@@ -19,7 +19,7 @@ import core  # noqa: E402
 import recall  # noqa: E402
 import rules as rulebook  # noqa: E402
 
-VERSION = "0.10.7"
+VERSION = "0.10.8"
 MAX_PENDING_TOOL_CALLS = 16
 INSTRUCTIONS = (
     "EverOS 是用户跨 agent、跨设备共用的长期记忆。会话开始调用 memory_profile 了解用户，"
@@ -47,7 +47,9 @@ PRACTICE_DESCRIPTION = (
     "EverOS v2 只提炼有试错、意外发现、非显然诊断或用户纠正的轨迹，顺利执行的线性流程通常不会生成做法 case："
     "走错的路和失败的尝试单独记一步并标 outcome=failed，出乎意料的结果标 outcome=unexpected；"
     "result 第一句写这一步的发现；这一步之后用户纠正或改向的原话填 user_correction；"
-    "conclusion 写根因、解法、怎么验证、踩过的坑。v2 add已抽取时有界回读case；"
+    "conclusion 写根因、解法、怎么验证、踩过的坑。排障若产出需跨会话沿用的长期业务事实或约束，"
+    "另用 memory_remember 在主会话留 1–2 句结论并标注 topic，无需复制整条步骤轨迹。"
+    "v2 add已抽取时有界回读case；"
     "仅接受入缓冲时不自动flush或轮询，返回session_id供必要时显式抽取。"
 )
 
@@ -66,7 +68,8 @@ TOOLS = [
      "description": "按语义检索用户的长期记忆。kind=episodes 只查事件，practices 只查做法/经验，all 两者都查。"
                     "常规每条用户消息首次检索默认 agentic，可显式选 context 或 hybrid，默认总预算180秒，可配置或按次修改。"
                     "method=context 调用 EverOS Cloud Context Retrieval（POST /api/v2/memory/context，用户事件轨道走 context，"
-                    "做法轨道并行走 agentic；kind=practices 时直接路由 agentic）；提示词 hook 仅在会话首轮自动走 context，"
+                    "做法轨道并行走 agentic；kind=practices 时直接路由 agentic；kind=all 且用户轨道返回 [cited] 而做法轨道未命中时，"
+                    "自动按核心引用线索接力补查一次做法 hybrid）；提示词 hook 仅在会话首轮自动走 context，"
                     "同会话后续常规提问走 agentic；遇到上下文压缩或重置恢复、明显话题转向或跨会话多跳难题时，"
                     "由 agent 主动调用 memory_search(method=\"context\")。新线索、失败、历史决策缺口应继续定向补查；"
                     "结果带ID、[cited] 标记与截断提示，memory_open 可展开，"
@@ -115,7 +118,7 @@ TOOLS = [
          "content": {"type": "string", "minLength": 1, "description": "结论 + 做了什么 + 证据（文件:行、MR、commit、链接）"},
          "user_said": {"type": "string", "description": "用户原话（可选，不要改写）"},
          "conversation_id": {"type": "string", "minLength": 1, "maxLength": 160,
-                             "description": "hook给出的宿主原生会话ID（可选）；已有本机采集账本时并入同一EverOS session_id"}}}},
+                             "description": "hook给出的宿主原生会话ID（可选）；hook首轮提示即预绑定账本，可从首轮起并入同一EverOS session_id"}}}},
     {"name": "memory_record_practice",
      "description": PRACTICE_DESCRIPTION,
      "inputSchema": {"type": "object", "required": ["topic", "task", "steps", "conclusion"], "properties": {

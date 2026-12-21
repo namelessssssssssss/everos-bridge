@@ -281,6 +281,8 @@ class WriteModeAndNoiseFilterTests(IsolatedCore):
             self.assertEqual(self.api.call_count, 2)
 
     def test_daily_soft_budget_auto_downgrades_to_curated_resets_next_day_and_keeps_secrets_out(self):
+        self.assertEqual(quota.DEFAULT_DAILY_BUDGET, 120)
+        self.assertEqual(quota.parse_daily_budget({}), 120)
         with patch.dict(os.environ, {"EVEROS_DAILY_WRITE_BUDGET": "2"}):
             for idx in range(3):
                 tpath = self.root / f"b_{idx}.jsonl"
@@ -316,6 +318,18 @@ class WriteModeAndNoiseFilterTests(IsolatedCore):
             self.assertEqual(status_json[0]["daily_budget"]["curated_writes"], 1)
             self.assertTrue(status_json[0]["daily_budget"]["downgraded"])
 
+            # Disabling (0) or raising the soft cap mid-day immediately clears downgraded status and re-enables auto capture.
+            with patch.dict(os.environ, {"EVEROS_DAILY_WRITE_BUDGET": "0"}):
+                st_zero = quota.DailyBudget(core.STATE, core.cfg()).status()
+                self.assertFalse(st_zero["enabled"])
+                self.assertFalse(st_zero["downgraded"])
+                self.assertTrue(core.allow_auto_write())
+            with patch.dict(os.environ, {"EVEROS_DAILY_WRITE_BUDGET": "10"}):
+                st_raised = quota.DailyBudget(core.STATE, core.cfg()).status()
+                self.assertTrue(st_raised["enabled"])
+                self.assertFalse(st_raised["downgraded"])
+                self.assertTrue(core.allow_auto_write())
+
             self.api.return_value = {"data": {"total_count": 5}}
             report, healthy = core.doctor_result()
             self.assertTrue(healthy)
@@ -348,6 +362,153 @@ class WriteModeAndNoiseFilterTests(IsolatedCore):
             self.assertFalse(bad_healthy)
             self.assertIn("EVEROS_WRITE_MODE", bad_report)
             self.assertIn("EVEROS_DAILY_WRITE_BUDGET", bad_report)
+
+    def test_turn1_prompt_prebinding_coalesces_remember_and_dedupes_first_stop(self):
+        # 1. Turn-1 UserPromptSubmit pre-binds deterministic cx_ ledger with 0 network calls.
+        with patch.object(core, "search_items", return_value=[]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            hook.on_prompt({
+                "session_id": "t1_codex_sess",
+                "prompt": "决定采用首轮预绑定方案",
+                "cwd": str(self.root / "demo_repo"),
+                "turn_id": "turn-1",
+            })
+        self.api.assert_not_called()
+        sp = core.SESS_DIR / "t1_codex_sess.json"
+        self.assertTrue(sp.is_file())
+        pre = core.load_state(sp)
+        self.assertTrue(pre.get("prebound"))
+        self.assertTrue(pre["everos_session_id"].startswith("cx_"))
+        self.assertEqual(pre.get("writes"), 0)
+        self.assertEqual(pre.get("messages"), 0)
+        self.assertFalse(pre.get("has_user"))
+        self.assertFalse(pre.get("pending"))
+
+        # Unwritten pre-bound ledger cannot be flushed before any write occurs.
+        with self.assertRaisesRegex(ValueError, "尚未写入"):
+            core.flush_memory("too early", conversation_id="t1_codex_sess")
+        self.api.assert_not_called()
+
+        # 2. Turn-1 memory_remember(conversation_id=...) BEFORE first Stop lands in the SAME everos_session_id!
+        self.api.return_value = response("accumulated")
+        receipt = core.remember("codex", "prebind", "采用首轮预绑定避免裂脑", "决定采用首轮预绑定方案",
+                                conversation_id="t1_codex_sess")
+        self.assertEqual(self.api.call_count, 1)
+        self.assertEqual(self.api.call_args.args[1]["session_id"], pre["everos_session_id"])
+        self.assertIn("session_id=" + pre["everos_session_id"], receipt)
+        after_rem = core.load_state(sp)
+        self.assertEqual(after_rem["writes"], 1)
+        self.assertEqual(after_rem["messages"], 2)
+        self.assertTrue(after_rem["pending"])
+        self.assertTrue(after_rem["has_user"])
+        self.assertEqual(after_rem["remember_turn"]["offset"], 0)
+
+        # 3. Turn-1 Stop locks onto the SAME everos_session_id, clears prebound, and eco-dedupes the trailing reply!
+        tpath = self.root / "t1_codex.jsonl"
+        tpath.write_text(
+            json.dumps(codex_message("user", "决定采用首轮预绑定方案"), ensure_ascii=False) + "\n"
+            + json.dumps(codex_message("assistant", "长篇总结：" + ("细节" * 600), "final"), ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        core.write_turns({
+            "session_id": "t1_codex_sess",
+            "transcript_path": str(tpath),
+            "hook_event_name": "Stop",
+            "cwd": str(self.root / "demo_repo"),
+        })
+        self.assertEqual(self.api.call_count, 1)  # 0 extra /add calls thanks to Turn-1 eco dedup!
+        after_stop = core.load_state(sp)
+        self.assertEqual(after_stop["everos_session_id"], pre["everos_session_id"])
+        self.assertNotIn("prebound", after_stop)
+        self.assertEqual(after_stop["transcript_path"], str(tpath))
+        self.assertEqual(after_stop["offset"], tpath.stat().st_size)
+
+        # 4. EVEROS_WRITE_MODE=off skips pre-binding completely.
+        with patch.dict(os.environ, {"EVEROS_WRITE_MODE": "off"}), \
+                patch.object(core, "search_items", return_value=[]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            hook.on_prompt({"session_id": "off_sess", "prompt": "hello", "turn_id": "t1"})
+        self.assertFalse((core.SESS_DIR / "off_sess.json").exists())
+
+        # 5. Pre-bound session WITHOUT Turn-1 remember still skips 0-user transcripts and upgrades historical timestamp.
+        self.api.reset_mock()
+        with patch.object(core, "search_items", return_value=[]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            hook.on_prompt({"session_id": "no_rem_sess", "prompt": "check history", "turn_id": "t1"})
+        zero_user = self.root / "zero_user.jsonl"
+        zero_user.write_text(json.dumps(codex_message("assistant", "system note", "final")) + "\n", encoding="utf-8")
+        core.write_turns({"session_id": "no_rem_sess", "transcript_path": str(zero_user), "hook_event_name": "Stop"})
+        self.api.assert_not_called()
+
+        dated = self.root / "dated.jsonl"
+        dated.write_text(
+            json.dumps({**codex_message("user", "历史对话"), "timestamp": "2026-10-10T01:00:00Z"}, ensure_ascii=False) + "\n"
+            + json.dumps({**codex_message("assistant", "历史回复", "final"), "timestamp": "2026-10-10T01:00:05Z"}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        core.write_turns({"session_id": "no_rem_sess", "transcript_path": str(dated), "hook_event_name": "Stop"})
+        self.assertEqual(self.api.call_count, 1)
+        upgraded = core.load_state(core.SESS_DIR / "no_rem_sess.json")
+        self.assertTrue(upgraded["everos_session_id"].startswith("cx_20261010_"))
+        self.assertNotIn("prebound", upgraded)
+
+        # 6. Antigravity PreInvocation and MiMo --mimo-recall also pre-bind for Turn-1 remember coalescing.
+        self.api.reset_mock()
+        ag_sid = "01145a13-411a-40e1-aa3f-92645591a2a4"
+        with patch.object(core, "search_items", return_value=[]), \
+                patch.object(core, "profile_text", return_value=""), \
+                patch.dict(os.environ, {"EVEROS_HOST": "antigravity", "EVEROS_HOOK_EVENT": "PreInvocation"}), \
+                patch.object(sys, "argv", ["hook.py"]), \
+                patch.object(sys, "stdin", io.StringIO(json.dumps({
+                    "conversationId": ag_sid, "invocationNum": 0, "workspacePaths": [str(self.root / "ott_web")],
+                    "lastUserInput": "<USER_REQUEST>\n首轮问题\n</USER_REQUEST>",
+                }))), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(hook.main(), 0)
+        ag_pre = core.load_state(core.SESS_DIR / f"{ag_sid}.json")
+        self.assertTrue(ag_pre["everos_session_id"].startswith("ag_"))
+        core.remember("antigravity", "ag_t1", "首轮结论", "首轮问题", conversation_id=ag_sid)
+        self.assertEqual(self.api.call_args.args[1]["session_id"], ag_pre["everos_session_id"])
+
+        self.api.reset_mock()
+        with patch.object(core, "search_items", return_value=[]), \
+                patch.object(core, "profile_text", return_value=""), \
+                patch.object(sys, "argv", ["hook.py", "--mimo-recall"]), \
+                patch.object(sys, "stdin", io.StringIO(json.dumps({
+                    "session_id": "mimo_t1_sess", "query": "首轮问题", "first": True,
+                }))), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(hook.main(), 0)
+        mimo_pre = core.load_state(core.SESS_DIR / "mimo_t1_sess.json")
+        self.assertTrue(mimo_pre["everos_session_id"].startswith("mc_"))
+        core.remember("mimocode", "mimo_t1", "首轮结论", "首轮问题", conversation_id="mimo_t1_sess")
+        self.assertEqual(self.api.call_args.args[1]["session_id"], mimo_pre["everos_session_id"])
+        core.write_mimo_turns({
+            "session_id": "mimo_t1_sess", "title": "新标题",
+            "trajectory": [{"role": "user", "content": "第二轮"}, {"role": "assistant", "content": "回复"}],
+        })
+        self.assertEqual(self.api.call_args.args[1]["session_id"], mimo_pre["everos_session_id"])
+
+    def test_prompt_blocks_echoes_conversation_id_on_subsequent_memory_injections_only_when_nonempty(self):
+        item1 = [{"id": "m1", "ref": "em_" + "1" * 40, "kind": "episode", "text": "第一轮记忆",
+                  "date": "2026-12-01", "source": "v2/episode", "truncated": False}]
+        item2 = [{"id": "m2", "ref": "em_" + "2" * 40, "kind": "episode", "text": "第十轮记忆",
+                  "date": "2026-12-02", "source": "v2/episode", "truncated": False}]
+        with patch.object(core, "search_items", side_effect=[item1, item2, item2]):
+            turn1 = hook.build_prompt_blocks("long_conv_42", "first question")
+            turn2 = hook.build_prompt_blocks("long_conv_42", "tenth question")
+            turn3 = hook.build_prompt_blocks("long_conv_42", "tenth question")
+        mem1 = next(b for b in turn1 if b.startswith("【EverOS 相关记忆】"))
+        self.assertNotIn("[conversation_id=long_conv_42]", mem1)
+        self.assertTrue(any("conversation_id=long_conv_42" in b for b in turn1))
+
+        self.assertEqual(len(turn2), 1)
+        self.assertTrue(turn2[0].startswith("【EverOS 相关记忆】"))
+        self.assertIn("[conversation_id=long_conv_42]", turn2[0].splitlines()[0])
+        self.assertIn("第十轮记忆", turn2[0])
+
+        # Empty/duplicate turn emits zero blocks (no spurious standalone conversation_id noise).
+        self.assertEqual(turn3, [])
 
 
 if __name__ == "__main__":

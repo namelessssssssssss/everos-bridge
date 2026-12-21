@@ -150,6 +150,42 @@ def record_turn_prompt(state: dict, turn_id: object, prompt: str) -> None:
     state["turn_prompts"] = prompts
 
 
+def _infer_prompt_host(payload: dict, *, kimi: bool = False, antigravity: bool = False) -> str:
+    if antigravity:
+        return "antigravity"
+    env_host = os.environ.get("EVEROS_HOST", HOST_OVERRIDE)
+    if env_host:
+        return env_host
+    client = str(payload.get("client_type") or "").lower()
+    sid = str(payload.get("session_id") or "")
+    tpath = str(payload.get("transcript_path") or "")
+    if kimi or client.startswith("kimi"):
+        if "kimi-desktop" in tpath or sid.startswith("conv-"):
+            return "kimi_desktop"
+        return "kimi"
+    if "trae" in client or "trae" in tpath.lower():
+        return "trae"
+    if "antigravity" in client or "antigravity" in tpath.lower():
+        return "antigravity"
+    if "/.claude/" in tpath or "\\.claude\\" in tpath or "claude" in client:
+        return "claude_code"
+    if "codex" in client or "/.codex/" in tpath or "\\.codex\\" in tpath or payload.get("turn_id") is not None:
+        return "codex"
+    return "claude_code"
+
+
+def _bind_prompt_session(sid: str, host: str, payload: dict) -> None:
+    if not sid:
+        return
+    cwd = str(payload.get("cwd") or "")
+    title = str(payload.get("session_title") or payload.get("thread_name")
+                or payload.get("session_name") or payload.get("title") or "")
+    try:
+        core.ensure_session_binding(sid, host=host, cwd=cwd, title=title)
+    except Exception as exc:
+        core.log_error("session prebind failed", exc)
+
+
 def build_prompt_blocks(sid: str, prompt: str, *, need_profile: bool = False,
                         turn_id: object = None) -> list[str]:
     """按提问检索并可选补画像；会话内去重。返回待注入文本块。"""
@@ -186,7 +222,8 @@ def build_prompt_blocks(sid: str, prompt: str, *, need_profile: bool = False,
     fresh = recall.fresh_items(st, question, items)
     text, shown_ids = core.format_items_with_ids(fresh, limit=chars)
     if text:
-        blocks.append(f"【EverOS 相关记忆】{HEADER}\n{text}")
+        conv_hint = f" [conversation_id={sid}]" if sid and st.get("turns") else ""
+        blocks.append(f"【EverOS 相关记忆】{HEADER}{conv_hint}\n{text}")
         seen.update(shown_ids)
     if retrieved:
         recall.record_coverage(st, question, fresh, shown_ids)
@@ -212,6 +249,7 @@ def on_prompt(payload: dict, kimi: bool = False) -> None:
     # 后台任务通知、系统提醒也会触发 UserPromptSubmit，不是用户提问，检索只会带来噪声
     if not prompt or prompt.startswith(core._SKIP_PREFIX + ("<system-reminder>",)):
         return
+    _bind_prompt_session(sid, _infer_prompt_host(payload, kimi=kimi), payload)
     state_p = recall.state_path(sid or "nosession")
     st = core.load_state(state_p)
     first = not st.get("turns") or st.get("identity") not in (None, recall.identity())
@@ -278,6 +316,7 @@ def main() -> int:
             prompt = str(data.get("query") or "").strip()
             if not prompt or prompt.startswith(core._SKIP_PREFIX + ("<system-reminder>",)):
                 return 0
+            _bind_prompt_session(sid, "mimocode", data)
             blocks = build_prompt_blocks(sid, prompt, need_profile=bool(data.get("first")))
             if blocks:
                 print("\n\n".join(blocks))
@@ -401,6 +440,7 @@ def main() -> int:
                         st["last_invocation_num"] = inv_num
                 blocks = []
                 if not skip_prompt:
+                    _bind_prompt_session(sid0, "antigravity", payload)
                     blocks = build_prompt_blocks(sid0, prompt)
                     with recall.locked(sid0 or "nosession") as st:
                         st["ag_turn_open"] = True
