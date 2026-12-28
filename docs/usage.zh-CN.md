@@ -45,8 +45,8 @@ EVEROS_API_VERSION=v2
 | `EVEROS_READ_V1` | 关闭 | 设置为 `1`，合并旧版 v1 检索，并在 v2 模式下启用做法双写 |
 | `EVEROS_AGENT_ID` | `<user_id>_agent` | 各宿主共用的助手身份 |
 | `EVEROS_AGENTIC_TIMEOUT` | `180` | `agentic` 与 `context` 检索的总预算（含回退），单位为秒 |
-| `EVEROS_PROMPT_CONTEXT` | `1` | 设为 `0`（或 `false` / `off` / `no`）时，关闭提示词 hook 在会话首轮自动使用 `context`（首轮改为 `agentic`，不影响显式调用 `method="context"`） |
-| `EVEROS_PROMPT_FIRST_METHOD` | `context` | 提示词 hook 会话首轮默认检索方法：`context`（默认）、`agentic` 或 `hybrid`（`EVEROS_PROMPT_CONTEXT=0` 时覆盖为 `agentic`） |
+| `EVEROS_PROMPT_CONTEXT` | `1` | 设为 `0`（或 `false` / `off` / `no`）时，关闭提示词 hook 自动使用 `context`（全轮次改为 `agentic`，不影响显式调用 `method="context"`） |
+| `EVEROS_PROMPT_METHOD` | `context` | 提示词 hook 每轮默认检索方法：`context`（默认）、`agentic` 或 `hybrid`（兼容旧名 `EVEROS_PROMPT_FIRST_METHOD`；`EVEROS_PROMPT_CONTEXT=0` 时覆盖为 `agentic`） |
 | `EVEROS_CASE_WAIT` | `30` | 做法 case 回读的最长等待秒数；从 0.10.0 起，只有 v2 add 返回 `extracted` 才轮询；`0` 关闭回读 |
 | `EVEROS_INJECT` | 开启 | 设置为 `0`，关闭自动注入 |
 | `EVEROS_PROFILE_CHARS` | `2500` | SessionStart 自动注入画像的字数上限（0.10.6+，按完整行截断） |
@@ -143,7 +143,7 @@ everos flush --conversation-id NATIVE_SESSION_ID \
 
 ## 检索超时与触发策略
 
-提示词 hook **仅在会话首轮**自动使用 `context` 检索（Cloud-only `POST /api/v2/memory/context`，可通过 `EVEROS_PROMPT_CONTEXT` 与 `EVEROS_PROMPT_FIRST_METHOD` 配置），同会话后续常规提问仍自动使用 `agentic`。由于上下文压缩或重置恢复不重置轮次计数，恢复后、出现话题转向或遇到跨会话多跳难题时，由 agent 主动调用 `memory_search(method="context")` 查一轮。MCP `memory_search` 省略 `method` 时默认 `agentic`，并统一支持 `hybrid | agentic | context`（复用同一工具，避免与 `memory_context` 撞名）；独立 CLI `everos search` 默认使用 `hybrid`，支持 `--method agentic` 与 `--method context`。
+提示词 hook **每轮默认**自动使用 `context` 检索（Cloud-only `POST /api/v2/memory/context`，可通过 `EVEROS_PROMPT_CONTEXT` 与 `EVEROS_PROMPT_METHOD` 配置，兼容旧名 `EVEROS_PROMPT_FIRST_METHOD`）。MCP `memory_search` 省略 `method` 时默认 `context`（`kind="practices"` 省略时默认直接走 `agentic`），并统一支持 `hybrid | agentic | context`（复用同一工具，避免与 `memory_context` 撞名）；核查近期最新反转、实体增量盘点或全量时间线时可主动补查 `memory_search(method="agentic")`，已知明确线索快速补查可用 `hybrid`。独立 CLI `everos search` 保留默认 `hybrid`，支持 `--method context` 与 `--method agentic`。
 
 当 `method="context"` 时：
 

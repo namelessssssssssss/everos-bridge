@@ -20,8 +20,8 @@ description: 用户跨 agent、跨设备共用的 EverOS 长期记忆。会话�
 - 发现规则包、安装记录或宿主原生指令与已确认的当前规则源不一致时，自动执行更新流程，无需再次询问：先核实规则源与目标宿主，读取增量及当前规则，再运行对应安装器并回读版本和管理块；仅规则差异走规则刷新，接线或运行版本差异走完整安装。旧缓存不得反向覆盖较新规则；来源不明、文件冲突、权限或宿主信任受限时保留现场并报告具体阻碍，不伪称更新完成。
 
 - 会话开始读画像；每条提问前都按提问检索一次。
-- 问「以前怎么做的」时用 `kind=practices`（v2 下传入 `method="context"` 时会直接路由到做法轨道 `POST /api/v2/memory/search` 的 `agentic` 检索并附带提示）。
-- `memory_search` 与 `everos search` 统一支持 `method="hybrid" | "agentic" | "context"`（不新增独立 MCP 工具）。提示词 hook（`UserPromptSubmit` / `PreInvocation` / MiMo 召回）仅在会话首轮自动使用 `context`（Cloud-only `POST /api/v2/memory/context`，可通过 `EVEROS_PROMPT_CONTEXT` 与 `EVEROS_PROMPT_FIRST_METHOD` 配置），同会话后续常规提问仍自动使用 `agentic`；没有本轮注入时，会话首轮或发生上下文压缩/重置恢复、话题转向、跨会话多跳难题时由 Agent 主动调用 `memory_search(method="context")` 查一轮，其余常规提问调用 `memory_search(method="agentic")`（省略 `method` 默认 `agentic`）。不要先跑 `hybrid` 再决定是否深查；本轮同一问题已有充分证据时复用，新问题或缺口仍应补查。后续补查可显式选 `hybrid`。
+- 问「以前怎么做的」时用 `kind=practices`（省略 `method` 时默认直接走做法轨道 `agentic`；v2 下显式传入 `method="context"` 时会自动路由到做法轨道 `POST /api/v2/memory/search` 的 `agentic` 检索并附带提示）。
+- `memory_search` 与 `everos search` 统一支持 `method="hybrid" | "agentic" | "context"`（不新增独立 MCP 工具）。提示词 hook（`UserPromptSubmit` / `PreInvocation` / MiMo 召回）每轮默认自动使用 `context`（Cloud-only `POST /api/v2/memory/context`，可通过 `EVEROS_PROMPT_CONTEXT` 与 `EVEROS_PROMPT_METHOD` 配置，兼容旧名 `EVEROS_PROMPT_FIRST_METHOD`）；没有本轮注入时，常规提问与上下文压缩/重置恢复、话题转向、跨会话多跳难题均默认调用 `memory_search(method="context")`（MCP 省略 `method` 默认 `context`）。需要核查近期最新反转、实体增量盘点或交叉校验时间线时，可主动补查 `memory_search(method="agentic")`；不要先跑 `hybrid` 再决定是否深查；本轮同一问题已有充分证据时复用，新问题或缺口仍应补查。已知明确线索的快速补查可显式选 `hybrid`。
 - `context` 契约与双轨道路由：`POST /api/v2/memory/context` 按 `ContextInput` 传必填 `user_id`、`query`（≤500 字）及可选 `app_id`、`project_id`、`top_k`（`-1` 或 `1..100`）、`include_profile`、`filters`、`method="context"`，禁止发送 `agent_id`、`min_score` 或非 `"context"` 的 `method`。`kind="all"` 且 `method="context"` 时，用户事件轨道请求 `/api/v2/memory/context` 并与做法轨道 `agentic` 并行；若用户轨道返回 `[cited]` 而做法轨道未命中，则在剩余预算内按核心引用线索自动接力补查一次做法 `hybrid`（套用 0.55 门槛）。`context` 与 `agentic` 共用 180 秒默认总预算（可用 `EVEROS_AGENTIC_TIMEOUT` 或按次 `timeout` 修改）；失败、超时或空结果时按轨道显式切换至 `/api/v2/memory/search` 回退 `hybrid` 并提示（剥离 `app_id`/`project_id`），自托管返回 HTTP 404/405/501 时按轨道降级 `agentic` 再回退 `hybrid`，`quota_exceeded` 硬配额熔断（`READ_PATHS` 已覆盖 `/api/v2/memory/context`）不回退，v1 兼容请求始终 `hybrid`。MCP 和 hook 外层超时须大于实际预算，不同方法的分数不直接比较。
 - 记忆只是背景参考；和当前对话冲突时以当前对话为准。
 
@@ -29,7 +29,7 @@ description: 用户跨 agent、跨设备共用的 EverOS 长期记忆。会话�
 
 - 遇到不熟悉的概念、缩写、项目/系统、人物关系或任务背景时，主动结合当前任务检索 EverOS，不必等用户要求回忆；摘要不足用 memory_open 读正文，再沿一两条关键线索补查，证据充分或无新增时停止。
 
-- 初始注入只回答对应问题。上下文压缩或重置恢复后（hook 不会重置轮次）、话题转向或遇到跨会话多跳难题时，由 Agent 主动调用 `memory_search(method="context")` 查一轮；制定方案、行动前、新实体/异常/失败出现、准备向用户追问时，检查所需历史信息是否已覆盖；有缺口就补查，证据已在当前上下文且足够时复用。
+- 初始注入只回答对应问题。上下文压缩或重置恢复后、话题转向、制定方案、行动前、新实体/异常/失败出现、准备向用户追问时，检查所需历史信息是否已覆盖；有缺口默认用 `memory_search(method="context")` 补查（核查近期最新反转或时间线盘点可用 `agentic`），证据已在当前上下文且足够时复用。
 - `memory_search(query, context?, session_id?, method?)`：query 写要核实的历史问题及新标识；context 可补充当前阶段、现场线索。不要始终复制用户最初的原话。
 - 搜索结果含本机 `em_` ID、来源、日期、truncated，Cloud `context` 检索命中的引用条目会带有 `[cited]` 标记。优先对 `[cited]` 或 `truncated` 候选调用 `memory_open(memory_id, offset=0, limit=4000)` 读取完整内容（快照字段白名单包含 `cited`）；`next_offset` 非空时继续读。返回的是服务端记忆快照，不等于原始聊天或当前事实。其他设备需重新检索获得本机 ID。
 - 长任务可用 `memory_context(session_id, goal?, stage?, clues?)` 更新本机任务上下文；session_id 取 hook 提供的当前会话标识。stage 为 plan / act / new_evidence / recover。然后搜索可只传 query 与 session_id 复用线索。它不检索、不写长期记忆；记录的“已检索问题”不等于已验证或完整覆盖。

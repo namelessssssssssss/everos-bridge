@@ -47,7 +47,7 @@ def prepare(tool: str, args: dict, env=None) -> tuple[dict, float]:
     """Return call args with the Doubao agentic/context budget applied, plus the client wait."""
     env = os.environ if env is None else env
     args = dict(args)
-    if tool == "memory_search" and args.get("method", "agentic") in ("agentic", "context") and "timeout" not in args:
+    if tool == "memory_search" and args.get("method", "context") in ("agentic", "context") and "timeout" not in args:
         args["timeout"] = _positive("EVEROS_DOUBAO_AGENTIC_TIMEOUT",
                                     env.get("EVEROS_DOUBAO_AGENTIC_TIMEOUT") or DOUBAO_AGENTIC_BUDGET)
     if env.get("EVEROS_MCP_CLIENT_TIMEOUT"):

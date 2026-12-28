@@ -10,7 +10,7 @@ Doubao Work 是云端 Linux 会话：agent 运行在受控 VM 里，**不能自�
 | --- | --- | --- |
 | L1 MCP | `memory_*` 工具（含规则和按需抽取） | `bin/everos-mcp`（命令行 stdio 客户端，调未改动的 `plugin/everos/mcp_server.py`） |
 | L2 指令 | 每轮读写规则 | 用户级 skill `everos-memory`（`plugin/skills/everos-memory-doubao`） |
-| L3 提问前检索 | 画像/记忆注入 | 无 hook；由 agent 按 skill 每轮主动调 `memory_profile` / `memory_search`（会话首轮与压缩恢复/话题转向/跨会话多跳难题用 `context`，后续常规提问用 `agentic`），任务中按缺口补查并用 `memory_open` 展开 |
+| L3 提问前检索 | 画像/记忆注入 | 无 hook；由 agent 按 skill 每轮主动调 `memory_profile` / `memory_search`（每轮默认 `context`，核查最新反转或时间线盘点时可补查 `agentic`），任务中按缺口补查并用 `memory_open` 展开 |
 | L4 回合结束采集 | 对话原文入库 | 无 hook；每轮回复前主动跑 `everos-doubao-ingest` |
 
 ## 安装
@@ -67,7 +67,7 @@ python3 -c "import time;open('$HOME/.everos/state/doubao_ingest_since','w').writ
 ```bash
 bash ~/.doubao/agent_mode/workspace/.user_skills/everos-memory/scripts/check.sh  # 环境自检
 
-# L3（由 agent 主动执行；会话首轮与压缩恢复/话题转向/跨会话多跳难题用 context，后续常规提问用 agentic，后台运行，预算 600 秒）
+# L3（由 agent 主动执行；每轮默认 context，核查最新反转或时间线盘点时可补查 agentic，后台运行，预算 600 秒）
 everos-mcp memory_profile '{}'
 everos-mcp memory_search '{"query":"…","kind":"all","top_k":5,"method":"context","session_id":"dw_<会话id>"}'
 everos-mcp memory_search '{"query":"…","kind":"all","top_k":5,"method":"agentic","session_id":"dw_<会话id>"}'

@@ -60,6 +60,7 @@ class RetrievalWorkflowTests(IsolatedCore):
     def test_startup_guide_and_policy_explain_context_triggers_and_memory_open(self):
         for doc in (recall.STARTUP_GUIDE, recall.POLICY):
             self.assertIn('memory_search(method="context")', doc)
+            self.assertIn('memory_search(method="agentic")', doc)
             self.assertIn("memory_open", doc)
             self.assertIn("[cited]", doc)
         self.assertNotIn("已自动走 context", recall.STARTUP_GUIDE)
@@ -134,7 +135,25 @@ class RetrievalWorkflowTests(IsolatedCore):
         self.assertIn("失败", recall.tool_reminder(payload))
         payload["tool_response"] = {"output": "x" * 1000 + " error E_FIXTURE_42"}
         self.assertIn("失败", recall.tool_reminder(payload))
-        self.assertIn("E_FIXTURE_42", core.load_state(recall.state_path("tools"))["clues"])
+        tool_state = core.load_state(recall.state_path("tools"))
+        self.assertIn("E_FIXTURE_42", tool_state["clues"])
+        self.assertEqual(tool_state["clues_source"], "tool_reminder")
+        # Same-turn explicit search can still reuse the tool error clue via session_id.
+        with patch.object(core, "search_items", return_value=[]) as same_turn_search:
+            core.search_text("why did this fail", session_id="tools", method="context")
+        self.assertIn("E_FIXTURE_42", same_turn_search.call_args.args[0])
+        # Next user prompt automatically drops stale tool_reminder clues so unrelated errors never pollute recall.
+        with patch.object(core, "search_items", return_value=[]) as next_prompt_search, \
+                patch.object(core, "profile_text", return_value=""):
+            hook.build_prompt_blocks("tools", "brand new topic question")
+        self.assertEqual(next_prompt_search.call_args.args[0], "brand new topic question")
+        self.assertNotIn("clues", core.load_state(recall.state_path("tools")))
+        # Explicit memory_context clues are preserved across prompts.
+        recall.update_context("tools", clues="EXPLICIT_TASK_CLUE")
+        with patch.object(core, "search_items", return_value=[]) as explicit_search, \
+                patch.object(core, "profile_text", return_value=""):
+            hook.build_prompt_blocks("tools", "follow up with explicit clue")
+        self.assertIn("EXPLICIT_TASK_CLUE", explicit_search.call_args.args[0])
         payload["tool_name"] = "mcp__everos__memory_search"
         self.assertEqual(recall.tool_reminder(payload), "")
         self.api.assert_not_called()

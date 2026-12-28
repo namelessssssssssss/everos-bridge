@@ -196,6 +196,9 @@ def build_prompt_blocks(sid: str, prompt: str, *, need_profile: bool = False,
     st["identity"] = recall.identity()
     st.setdefault("goal", prompt[:500])
     record_turn_prompt(st, turn_id, prompt)
+    if st.get("clues_source") == "tool_reminder":
+        st.pop("clues", None)
+        st.pop("clues_source", None)
     question = recall.query_text(prompt, recall.context_text(st) if st.get("clues") or st.get("stage") else "")
     budget = core.agentic_timeout()
     deadline = time.monotonic() + max(0.0, budget)
@@ -205,7 +208,7 @@ def build_prompt_blocks(sid: str, prompt: str, *, need_profile: bool = False,
         os.environ.get("EVEROS_HOST", HOST_OVERRIDE) in ("trae", "antigravity") and not st.get("profile_injected"))
     if need_profile:
         blocks.extend(profile_blocks(st, max(0.0, min(core.READ_TIMEOUT, budget, deadline - time.monotonic()))))
-    selected_method = core.prompt_first_method() if not st.get("turns") else "agentic"
+    selected_method = core.prompt_method()
     notices = []
     retrieved = True
     try:
@@ -229,9 +232,9 @@ def build_prompt_blocks(sid: str, prompt: str, *, need_profile: bool = False,
         recall.record_coverage(st, question, fresh, shown_ids)
     if not st.get("turns") or st.pop("needs_retrieval_policy", False):
         blocks.append(f"【EverOS 检索用法】session_id={sid}\n" + recall.POLICY +
-                      "\n提示词 hook 默认仅在会话首轮自动使用 context，同会话后续常规提问仍使用 agentic；"
-                      "遇到上下文压缩或重置恢复、明显话题转向，或跨会话多跳追踪的复杂难题时，"
-                      "请主动调用 memory_search(method=\"context\") 检索一轮；结果带 [cited] 标记或摘要截断时，"
+                      "\n提示词 hook 默认每轮使用 context（用户事件走 Cloud /api/v2/memory/context、做法并行走 agentic；"
+                      "可用 EVEROS_PROMPT_CONTEXT 或 EVEROS_PROMPT_METHOD 调整）；核查近期最新反转或全量时间线盘点时，"
+                      "可主动补查 memory_search(method=\"agentic\")；结果带 [cited] 标记或摘要截断时，"
                       "优先通过 memory_open 展开正文。"
                       f"\n结构化补写 memory_remember 可传 conversation_id={sid} 并入本会话缓冲；"
                       f"需要按需抽取本会话已采集的消息时，memory_flush 使用 conversation_id={sid} 并说明 reason。"
@@ -243,7 +246,7 @@ def build_prompt_blocks(sid: str, prompt: str, *, need_profile: bool = False,
 
 
 def on_prompt(payload: dict, kimi: bool = False) -> None:
-    """会话首轮按 core.prompt_first_method()（默认 context）检索，后续常规提问用 agentic，失败或空结果按轨道回退；会话内去重、总预算与字数有上限。"""
+    """每轮按 core.prompt_method()（默认 context）检索，失败或空结果按轨道回退；会话内去重、总预算与字数有上限。"""
     sid = str(payload.get("session_id") or "")
     prompt = str(payload.get("prompt") or "").strip()
     # 后台任务通知、系统提醒也会触发 UserPromptSubmit，不是用户提问，检索只会带来噪声

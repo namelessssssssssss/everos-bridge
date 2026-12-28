@@ -19,16 +19,16 @@ import core  # noqa: E402
 import recall  # noqa: E402
 import rules as rulebook  # noqa: E402
 
-VERSION = "0.10.8"
+VERSION = "0.10.9"
 MAX_PENDING_TOOL_CALLS = 16
 INSTRUCTIONS = (
     "EverOS 是用户跨 agent、跨设备共用的长期记忆。会话开始调用 memory_profile 了解用户，"
-    "每条提问前的首次记忆检索：没有本轮 hook 自动注入时，会话首轮调用 memory_search(method=context) 检索一轮，"
-    "同会话后续常规提问默认调用 memory_search(method=agentic)（本轮同一问题已有充分hook注入时复用）；"
-    "提示词 hook 默认仅在会话首轮自动尝试使用 context，同会话后续常规提问仍走 agentic；"
-    "遇到上下文压缩或重置恢复、明显话题转向，或跨会话多跳追踪的复杂难题时，"
-    "同样由 agent 主动调用 memory_search(method=context) 检索一轮（调用 EverOS Cloud Context Retrieval，"
-    "默认180秒总预算，失败、未命中或自托管返回404/405/501时按轨道降级 agentic 或回退 hybrid，做法记忆直接路由 agentic）。"
+    "每条提问前的首次记忆检索：没有本轮 hook 自动注入时，默认调用 memory_search(method=context)（省略 method 默认 context，"
+    "查询做法 kind=practices 时默认走 agentic；本轮同一问题已有充分 hook 注入时复用）；"
+    "提示词 hook 默认每轮自动尝试使用 context（用户事件走 EverOS Cloud /api/v2/memory/context、做法并行走 agentic，"
+    "默认180秒总预算，失败、未命中或自托管返回404/405/501时按轨道降级 agentic 或回退 hybrid）；"
+    "遇到上下文压缩或重置恢复、明显话题转向或跨会话多跳追踪时继续使用 context；"
+    "核查近期最新反转、实体增量盘点或全量时间线时，可主动补查 memory_search(method=agentic)。"
     + recall.POLICY + "问「以前怎么做的」用 kind=practices。任务交付、用户纠错、偏好暴露、决策形成时调用 memory_remember"
     "（content 写结论、做了什么、证据；user_said 放用户原话；有hook给出的原生会话ID时传 conversation_id 并入当前会话缓冲）；"
     "排障或工具用法闭环时调用 "
@@ -66,13 +66,13 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "memory_search",
      "description": "按语义检索用户的长期记忆。kind=episodes 只查事件，practices 只查做法/经验，all 两者都查。"
-                    "常规每条用户消息首次检索默认 agentic，可显式选 context 或 hybrid，默认总预算180秒，可配置或按次修改。"
+                    "每条用户消息首次检索与常规补查默认 context（省略 method 时 kind=all/episodes 默认 context，kind=practices 默认直接走 agentic），"
+                    "可显式选 agentic 或 hybrid，默认总预算180秒，可配置或按次修改。"
                     "method=context 调用 EverOS Cloud Context Retrieval（POST /api/v2/memory/context，用户事件轨道走 context，"
-                    "做法轨道并行走 agentic；kind=practices 时直接路由 agentic；kind=all 且用户轨道返回 [cited] 而做法轨道未命中时，"
-                    "自动按核心引用线索接力补查一次做法 hybrid）；提示词 hook 仅在会话首轮自动走 context，"
-                    "同会话后续常规提问走 agentic；遇到上下文压缩或重置恢复、明显话题转向或跨会话多跳难题时，"
-                    "由 agent 主动调用 memory_search(method=\"context\")。新线索、失败、历史决策缺口应继续定向补查；"
-                    "结果带ID、[cited] 标记与截断提示，memory_open 可展开，"
+                    "做法轨道并行走 agentic；显式传入 kind=practices 与 method=context 时自动路由 agentic 并提示；"
+                    "kind=all 且用户轨道返回 [cited] 而做法轨道未命中时，自动按核心引用线索接力补查一次做法 hybrid）；"
+                    "提示词 hook 默认每轮自动走 context；核查近期最新反转或实体增量盘点时，可主动补查 memory_search(method=\"agentic\")。"
+                    "新线索、失败、历史决策缺口应继续定向补查；结果带ID、[cited] 标记与截断提示，memory_open 可展开，"
                     "检查首轮结果揭示的实体/旧决定/依赖，围绕未解问题定向二次搜索；保留证据链，充分覆盖或无新增时停止。"
                     "失败、未命中或自托管返回 404/405/501 时按轨道降级 agentic 或回退 hybrid（硬配额熔断 quota_exceeded 不回退）。",
      "inputSchema": {"type": "object", "required": ["query"], "properties": {
@@ -83,9 +83,9 @@ TOOLS = [
                    "description": "每类记忆的召回上限：1–100；-1 交给服务端决定。输出仍受字数预算限制。",
                    "anyOf": [{"enum": [-1]}, {"type": "integer", "minimum": 1, "maximum": 100}]},
          "kind": {"type": "string", "enum": ["all", "episodes", "practices"], "default": "all"},
-         "method": {"type": "string", "enum": ["hybrid", "agentic", "context"], "default": "agentic",
-                    "description": "常规每条用户消息首次检索默认 agentic；context 用于 Cloud Context Retrieval"
-                                   "（压缩恢复、话题转向或跨会话多跳难题）；hybrid 可用于显式补查。"},
+         "method": {"type": "string", "enum": ["hybrid", "agentic", "context"], "default": "context",
+                    "description": "默认 context（Cloud Context Retrieval，kind=practices 省略时默认 agentic）；"
+                                   "agentic 可用于核查近期最新反转/增量盘点或显式做法深查；hybrid 可用于显式快速补查。"},
          "timeout": {"type": "number", "exclusiveMinimum": 0,
                      "description": "本次检索总预算（秒，含回退），优先于 EVEROS_AGENTIC_TIMEOUT；"
                                     "不填时 agentic 与 context 默认180秒或采用配置，hybrid 沿用原预算。"}}}},
@@ -297,13 +297,15 @@ class Server:
         if name == "memory_profile":
             return core.profile_text(limit=8000, with_ids=True) or "（画像为空）"
         if name == "memory_search":
-            options = {"method": args.get("method", "agentic"), "strict": True}
+            kind = args.get("kind", "all")
+            default_method = "agentic" if kind == "practices" else "context"
+            options = {"method": args.get("method", default_method), "strict": True}
             if "timeout" in args:
                 options["budget"] = args["timeout"]
             for key in ("context", "session_id"):
                 if key in args:
                     options[key] = args[key]
-            return core.search_text(args["query"], args.get("top_k", 5), args.get("kind", "all"),
+            return core.search_text(args["query"], args.get("top_k", 5), kind,
                                     **options) or "（没有相关记忆）"
         if name == "memory_open":
             return recall.open_memory(args["memory_id"], args.get("offset", 0), args.get("limit", 4000))

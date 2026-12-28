@@ -45,8 +45,8 @@ Replace the placeholders locally. Use unquoted values in `config.env` for compat
 | `EVEROS_READ_V1` | Disabled | Set to `1` to merge legacy v1 reads and enable practice dual-write in v2 mode |
 | `EVEROS_AGENT_ID` | `<user_id>_agent` | Assistant identity shared across hosts |
 | `EVEROS_AGENTIC_TIMEOUT` | `180` | Total retrieval budget for `agentic` and `context` search (including fallback), in seconds |
-| `EVEROS_PROMPT_CONTEXT` | `1` | Set to `0` (`false` / `off` / `no`) to disable automatic `context` retrieval on a session's first prompt turn in hooks (switches turn 1 to `agentic`; does not block explicit `method="context"`) |
-| `EVEROS_PROMPT_FIRST_METHOD` | `context` | First-turn prompt-hook retrieval method: `context` (default), `agentic`, or `hybrid` (overridden to `agentic` when `EVEROS_PROMPT_CONTEXT=0`) |
+| `EVEROS_PROMPT_CONTEXT` | `1` | Set to `0` (`false` / `off` / `no`) to disable automatic `context` retrieval in prompt hooks (switches all prompt turns to `agentic`; does not block explicit `method="context"`) |
+| `EVEROS_PROMPT_METHOD` | `context` | Default prompt-hook retrieval method for every turn: `context` (default), `agentic`, or `hybrid` (compatible with legacy `EVEROS_PROMPT_FIRST_METHOD`; overridden to `agentic` when `EVEROS_PROMPT_CONTEXT=0`) |
 | `EVEROS_CASE_WAIT` | `30` | Maximum practice-case readback wait, in seconds; from 0.10.0, polling runs only if the v2 add reports `extracted`; `0` disables it |
 | `EVEROS_INJECT` | Enabled | Set to `0` to disable automatic injection |
 | `EVEROS_PROFILE_CHARS` | `2500` | Character cap for automatic SessionStart profile injection (0.10.6+, truncated on complete line boundaries) |
@@ -143,7 +143,7 @@ The guide is local text and adds no network request. It can appear with an empty
 
 ## Retrieval timeouts and trigger strategy
 
-Prompt hooks automatically use `context` retrieval (`POST /api/v2/memory/context`, Cloud-only) on the **first prompt turn of a session** only (configurable via `EVEROS_PROMPT_CONTEXT` and `EVEROS_PROMPT_FIRST_METHOD`), and use `agentic` on subsequent regular turns in the same session. Because compaction or reset recovery does not reset the turn counter, the agent proactively calls `memory_search(method="context")` for one round after compaction/reset recovery, on a topic shift, or for cross-session multi-hop hard questions. MCP `memory_search` defaults to `agentic` when `method` is omitted and accepts `hybrid | agentic | context` (reusing the same tool without colliding with `memory_context`); the standalone CLI `everos search` defaults to `hybrid` and supports `--method agentic` and `--method context`.
+Prompt hooks automatically use `context` retrieval (`POST /api/v2/memory/context`, Cloud-only) on **every prompt turn by default** (configurable via `EVEROS_PROMPT_CONTEXT` and `EVEROS_PROMPT_METHOD`, with legacy `EVEROS_PROMPT_FIRST_METHOD` compatibility). MCP `memory_search` defaults to `context` when `method` is omitted (or `agentic` directly for `kind="practices"`) and accepts `hybrid | agentic | context` (reusing the same tool without colliding with `memory_context`); use `memory_search(method="agentic")` when cross-checking recent reversals or full entity timelines, and `hybrid` for fast follow-ups with explicit clues. The standalone CLI `everos search` defaults to `hybrid` and supports `--method context` and `--method agentic`.
 
 For `method="context"`:
 
