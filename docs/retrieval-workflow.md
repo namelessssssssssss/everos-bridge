@@ -16,7 +16,7 @@
 压缩/恢复/目标改变 → 旧覆盖失效 → 允许重新读取
 ```
 
-- `memory_search(query, context?, session_id?, method?)` 支持 `method="hybrid" | "agentic" | "context"`（不新增独立 MCP 工具，避免与 `memory_context` 撞名；MCP 省略 `method` 默认 `agentic`，独立 CLI 默认 `hybrid`）。提示词 hook（`UserPromptSubmit`、`PreInvocation`、`--mimo-recall`）**仅在会话首轮**自动使用 `context`（Cloud-only `POST /api/v2/memory/context`，受 `EVEROS_PROMPT_CONTEXT` 与 `EVEROS_PROMPT_FIRST_METHOD` 控制），同会话后续常规提问仍自动使用 `agentic`。上下文压缩或重置恢复后（`reset_context` 不重置 `turns`）、话题转向或遇到跨会话多跳难题时，由 Agent 主动调用 `memory_search(method="context")` 查一轮。`kind="all"` 且 `method="context"` 时，`v2u` 请求 `/api/v2/memory/context` 并与 `v2a` 做法轨道 `agentic` 并行；若 `v2u` 返回 `cited=True` 条目且 `v2a` 无有效命中（且非 `quota_exceeded`），则在剩余预算内按核心引用线索自动接力补查一次 `v2a` `hybrid`（套用 0.55 门槛）；`kind="practices"` 直接走 `v2a` `agentic` 并提示；`v1` 始终走 `hybrid`；共用 180 秒默认总预算（`EVEROS_AGENTIC_TIMEOUT`），自托管 HTTP 404/405/501 按轨道降级 `agentic` 后再回退 `hybrid`，`hybrid` 回退显式切换至 `/api/v2/memory/search`（剥离 `app_id`/`project_id`），`quota_exceeded` 硬配额熔断（`READ_PATHS` 已覆盖 `/api/v2/memory/context`）不回退。`query` 以当前要核实的问题为主；`context` 补新线索，合并后不超过服务端 500 字限制。带 `session_id` 时可复用 `memory_context` 中的线索并记录实际展示的候选。
+- `memory_search(query, context?, session_id?, method?)` 支持 `method="hybrid" | "agentic" | "context"`（不新增独立 MCP 工具，避免与 `memory_context` 撞名；MCP 省略 `method` 时 `kind="all"`/`"episodes"` 默认 `context`、`kind="practices"` 默认直接走 `agentic`，独立 CLI 保留默认 `hybrid`）。提示词 hook（`UserPromptSubmit`、`PreInvocation`、`--mimo-recall`）**每轮默认**自动使用 `context`（Cloud-only `POST /api/v2/memory/context`，受 `EVEROS_PROMPT_CONTEXT` 与 `EVEROS_PROMPT_METHOD` 控制，兼容旧名 `EVEROS_PROMPT_FIRST_METHOD`）。核查近期最新反转、实体增量盘点或交叉校验时间线时，可主动补查 `memory_search(method="agentic")`；`PreToolUse`/`PostToolUse` 写入的临时工具线索仅在同轮内有效，新一轮用户提问开始时自动清除。`kind="all"` 且 `method="context"` 时，`v2u` 请求 `/api/v2/memory/context` 并与 `v2a` 做法轨道 `agentic` 并行；若 `v2u` 返回 `cited=True` 条目且 `v2a` 无有效命中（且非 `quota_exceeded`），则在剩余预算内按核心引用线索自动接力补查一次 `v2a` `hybrid`（套用 0.55 门槛）；显式传入 `kind="practices"` 与 `method="context"` 直接走 `v2a` `agentic` 并提示；`v1` 始终走 `hybrid`；共用 180 秒默认总预算（`EVEROS_AGENTIC_TIMEOUT`），自托管 HTTP 404/405/501 按轨道降级 `agentic` 后再回退 `hybrid`，`hybrid` 回退显式切换至 `/api/v2/memory/search`（剥离 `app_id`/`project_id`），`quota_exceeded` 硬配额熔断（`READ_PATHS` 已覆盖 `/api/v2/memory/context`）不回退。`query` 以当前要核实的问题为主；`context` 补新线索，合并后不超过服务端 500 字限制。带 `session_id` 时可复用 `memory_context` 中的线索并记录实际展示的候选。
 - `memory_open(memory_id, offset=0, limit=4000)` 展开本机 `em_` 标识对应的记忆快照；页长 1–12000 字符，返回 `next_offset` 和总长度。Cloud `context` 检索命中的引用条目会展示 `[cited]` 标记，Agent 应优先展开 `[cited]` 或被截断的快照。快照包含服务返回的 `episode`、`summary`、`atomic_facts`、`cited` 或做法细节等允许字段；不承诺这些字段始终存在，也不声称是原始聊天全文。要核实时效仍须查当前事实源。
 - `memory_context(session_id, goal?, stage?, clues?)` 仅更新本机临时任务上下文。stage为plan、act、new_evidence、recover；recover或目标改变清除旧覆盖。它不执行网络检索、不写EverOS。`covered_questions`仅表示候选曾展示，`coverage_level=retrieved_candidates_not_verified`明确未验证。
 
@@ -32,12 +32,12 @@
 
 | 宿主 | 初始召回 | 任务中补查与展开 | 自动工具阶段提醒 | 压缩恢复 |
 | --- | --- | --- | --- | --- |
-| Claude Code / Codex | UserPromptSubmit（会话首轮 `context`，后续常规轮 `agentic`） | 共享规则＋MCP工具（含 `method="context"` 与 `memory_open`） | PreToolUse方案/修改前，PostToolUse失败后；均无网络、失败放行 | PreCompact失效，SessionStart compact/resume恢复规则（不重置轮次，Agent 主动调用 `memory_search(method="context")`） |
-| TraeX | 既有UserPromptSubmit（会话首轮 `context`，后续 `agentic`） | 共享规则＋MCP | 0.210.1起接入PreToolUse/PostToolUse本地提醒；旧版保留规则补查 | 既有PreCompact/PostCompact（恢复后由 Agent 主动 `context`） |
-| Google Antigravity | PreInvocation（按 `invocationNum` 会话首轮 `context`，后续 `agentic`） | 共享规则＋MCP＋skill | PostToolUse记录异常并在紧邻PreInvocation以ephemeralMessage注入；不覆盖工具输出 | 检测transcript.jsonl新增CHECKPOINT步骤自动失效与恢复（由 Agent 主动 `context`） |
-| Kimi Code / Kimi Work | 既有提问hook（会话首轮 `context`，后续 `agentic`） | MCP指令；桌面端同步skill | 不添加未核实事件 | 既有PreCompact或显式memory_context recover（由 Agent 主动 `context`） |
-| MiMoCode / Desktop | 既有Plugin chat.message（会话首轮 `context`，后续 `agentic`） | 共享规则＋MCP | tool.execute.before提示进入下次模型上下文；after提示追加工具输出 | experimental.session.compacting本机失效与规则恢复（由 Agent 主动 `context`） |
-| 仅MCP客户端 | Agent主动（会话首轮 `context`，后续 `agentic`） | MCP指令与工具 | 无宿主hook时由Agent判断 | 显式recover并由 Agent 主动 `memory_search(method="context")` |
+| Claude Code / Codex | UserPromptSubmit（每轮默认 `context`） | 共享规则＋MCP工具（默认 `context`，按需 `agentic`/`hybrid` 与 `memory_open`） | PreToolUse方案/修改前，PostToolUse失败后；均无网络、失败放行，临时工具线索不跨轮污染新提问 | PreCompact失效，SessionStart compact/resume恢复规则与画像 |
+| TraeX | 既有UserPromptSubmit（每轮默认 `context`） | 共享规则＋MCP | 0.210.1起接入PreToolUse/PostToolUse本地提醒；旧版保留规则补查 | 既有PreCompact/PostCompact |
+| Google Antigravity | PreInvocation（每轮默认 `context`） | 共享规则＋MCP＋skill | PostToolUse记录异常并在紧邻PreInvocation以ephemeralMessage注入；不覆盖工具输出，临时线索不污染下轮提问 | 检测transcript.jsonl新增CHECKPOINT步骤自动失效与恢复 |
+| Kimi Code / Kimi Work | 既有提问hook（每轮默认 `context`） | MCP指令；桌面端同步skill | 不添加未核实事件 | 既有PreCompact或显式memory_context recover |
+| MiMoCode / Desktop | 既有Plugin chat.message（每轮默认 `context`） | 共享规则＋MCP | tool.execute.before提示进入下次模型上下文；after提示追加工具输出 | experimental.session.compacting本机失效与规则恢复 |
+| 仅MCP客户端 | Agent主动（默认 `context`） | MCP指令与工具 | 无宿主hook时由Agent判断 | 显式recover并继续默认 `context` 检索 |
 
 工具提醒跳过memory工具，按动作/异常去重，只给证据缺口检查提示，不自动检索、不批准或阻止操作。错误识别是有限的文本启发式，不等同于证明工具技术失败或识别所有新实体；新实体的语义判断仍由Agent承担。
 

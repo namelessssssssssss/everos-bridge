@@ -18,8 +18,8 @@
   EVEROS_MIN_SCORE      v2 检索的得分门槛，默认 0.3
   EVEROS_RECALL_TIMEOUT 旧版画像读取预算（秒）；不再控制提问检索
   EVEROS_AGENTIC_TIMEOUT 自动/手动深检索（agentic 与 context）的总预算（秒），默认 180，包含回退
-  EVEROS_PROMPT_CONTEXT  首轮提示词 hook 是否自动启用 context 检索（1/0 或 true/false，默认 1）
-  EVEROS_PROMPT_FIRST_METHOD 首轮提示词 hook 的检索方式（context | agentic | hybrid，默认 context）
+  EVEROS_PROMPT_CONTEXT  提示词 hook 是否自动启用 context 检索（1/0 或 true/false，默认 1；0 退回 agentic）
+  EVEROS_PROMPT_METHOD   提示词 hook 每轮默认检索方式（context | agentic | hybrid，默认 context；兼容旧名 EVEROS_PROMPT_FIRST_METHOD）
   EVEROS_RECALL_CHARS   每轮注入上限（字），默认 2000
   EVEROS_PROFILE_CHARS  SessionStart 自动注入画像的上限（字，按整行截断），默认 2500
   EVEROS_PROFILE_EXCLUDE_CATEGORIES SessionStart 自动注入时过滤的画像分类（逗号分隔），默认 兴趣爱好,hobbies,interests；设 none 关闭过滤
@@ -181,7 +181,7 @@ def cfg() -> dict:
               "EVEROS_DAILY_WRITE_BUDGET", "EVEROS_ECO_ASSISTANT_CHARS", "EVEROS_ECO_USER_CHARS",
               "EVEROS_API_VERSION", "EVEROS_READ_V1", "EVEROS_AGENT_ID", "EVEROS_MIN_SCORE",
               "EVEROS_RECALL_TIMEOUT", "EVEROS_RECALL_CHARS", "EVEROS_AGENTIC_TIMEOUT",
-              "EVEROS_PROMPT_CONTEXT", "EVEROS_PROMPT_FIRST_METHOD",
+              "EVEROS_PROMPT_CONTEXT", "EVEROS_PROMPT_METHOD", "EVEROS_PROMPT_FIRST_METHOD",
               "EVEROS_PROFILE_CHARS", "EVEROS_PROFILE_EXCLUDE_CATEGORIES", "EVEROS_PROFILE_INCLUDE_TRAITS",
               "EVEROS_CASE_WAIT"):
         if k == "EVEROS_PROFILE_EXCLUDE_CATEGORIES" and k in os.environ:
@@ -244,28 +244,44 @@ def _parse_prompt_context(config: dict, *, strict: bool = False) -> bool:
     return True
 
 
-def _parse_prompt_first_method(config: dict, *, strict: bool = False) -> str:
-    raw = config.get("EVEROS_PROMPT_FIRST_METHOD")
+def _parse_prompt_method_value(config: dict, key: str, *, strict: bool = False) -> str | None:
+    raw = config.get(key)
     if isinstance(raw, bool):
         if strict:
-            raise ValueError("EVEROS_PROMPT_FIRST_METHOD 须为 context、agentic 或 hybrid")
-        return "context"
+            raise ValueError(f"{key} 须为 context、agentic 或 hybrid")
+        return None
     text = str(raw or "").strip().lower()
     if not text:
-        return "context"
+        return None
     if text in ("context", "agentic", "hybrid"):
         return text
     if strict:
-        raise ValueError("EVEROS_PROMPT_FIRST_METHOD 须为 context、agentic 或 hybrid")
-    return "context"
+        raise ValueError(f"{key} 须为 context、agentic 或 hybrid")
+    return None
+
+
+def _parse_prompt_first_method(config: dict, *, strict: bool = False) -> str:
+    value = _parse_prompt_method_value(config, "EVEROS_PROMPT_FIRST_METHOD", strict=strict)
+    return value or "context"
+
+
+def _parse_prompt_method(config: dict, *, strict: bool = False) -> str:
+    explicit = _parse_prompt_method_value(config, "EVEROS_PROMPT_METHOD", strict=strict)
+    legacy = _parse_prompt_method_value(config, "EVEROS_PROMPT_FIRST_METHOD", strict=strict)
+    return explicit or legacy or "context"
+
+
+def prompt_method(config: dict | None = None, *, strict: bool = False) -> str:
+    """解析提示词 hook 每轮的检索方式：默认 context，可由配置覆盖或降为 agentic。"""
+    c = cfg() if config is None else config
+    ctx_enabled = _parse_prompt_context(c, strict=strict)
+    method = _parse_prompt_method(c, strict=strict)
+    return method if ctx_enabled else "agentic"
 
 
 def prompt_first_method(config: dict | None = None, *, strict: bool = False) -> str:
-    """解析会话首轮提示词 hook 的检索方式：默认 context，可由配置覆盖或降为 agentic。"""
-    c = cfg() if config is None else config
-    ctx_enabled = _parse_prompt_context(c, strict=strict)
-    method = _parse_prompt_first_method(c, strict=strict)
-    return method if ctx_enabled else "agentic"
+    """兼容旧名：与 prompt_method 一致，返回当前提示词 hook 默认检索方式。"""
+    return prompt_method(config, strict=strict)
 
 
 def case_wait() -> float:
@@ -2701,12 +2717,18 @@ def doctor_result() -> tuple[str, bool]:
         ctx_enabled = _parse_prompt_context(c)
         config_errors.append(str(exc))
     try:
-        configured_first = _parse_prompt_first_method(c, strict=True)
+        configured_method = _parse_prompt_method_value(c, "EVEROS_PROMPT_METHOD", strict=True)
     except ValueError as exc:
         healthy = False
-        configured_first = _parse_prompt_first_method(c)
+        configured_method = _parse_prompt_method_value(c, "EVEROS_PROMPT_METHOD")
         config_errors.append(str(exc))
-    first_method = configured_first if ctx_enabled else "agentic"
+    try:
+        configured_first = _parse_prompt_method_value(c, "EVEROS_PROMPT_FIRST_METHOD", strict=True)
+    except ValueError as exc:
+        healthy = False
+        configured_first = _parse_prompt_method_value(c, "EVEROS_PROMPT_FIRST_METHOD")
+        config_errors.append(str(exc))
+    active_prompt_method = (configured_method or configured_first or "context") if ctx_enabled else "agentic"
     budget_note = ""
     if mode in ("eco", "full") and daily_cap > 0 and ready():
         bstat = quota.DailyBudget(STATE, c).status()
@@ -2720,7 +2742,7 @@ def doctor_result() -> tuple[str, bool]:
              "API key       " + ("已配置" if c.get("EVEROS_API_KEY") else
                                   "未配置，云端走网络密钥" if network_secret_mode() else
                                   "缺失：设置 EVEROS_API_KEY 或写入 config.env"),
-             f"读侧注入      {'关' if c.get('EVEROS_INJECT') == '0' else '开'}；首轮检索 {first_method}；写侧 {write_label}；"
+             f"读侧注入      {'关' if c.get('EVEROS_INJECT') == '0' else '开'}；提问检索 {active_prompt_method}；写侧 {write_label}；"
              f"min_score {_num('EVEROS_MIN_SCORE', 0.3)}；每轮预算 {_num('EVEROS_RECALL_TIMEOUT', 18):.0f}s / {int(_num('EVEROS_RECALL_CHARS', 2000))} 字"]
     for err in config_errors:
         lines.append(f"配置错误      {err}")
