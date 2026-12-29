@@ -186,3 +186,75 @@ class RetrievalWorkflowTests(IsolatedCore):
                                 text=True, capture_output=True, timeout=2)
         self.assertEqual(second.stdout, "")
         self.assertFalse(recall.state_path("disabled").exists())
+
+    def test_practice_stop_reminder_blocks_once_for_claude_codex_and_honors_guards(self):
+        def run_hook(payload, **env_overrides):
+            out = io.StringIO()
+            with patch.dict(os.environ, env_overrides), \
+                    patch.object(hook.sys, "argv", ["hook.py"]), \
+                    patch.object(hook.sys, "stdin", io.StringIO(json.dumps(payload))), \
+                    patch("sys.stdout", out):
+                self.assertEqual(hook.main(), 0)
+            return out.getvalue()
+
+        with patch.object(core, "search_items", return_value=[]), \
+                patch.object(core, "profile_text", return_value=""), \
+                patch.object(hook.subprocess, "Popen") as popen_mock:
+            # 1) Claude/Codex turn with 3 tool calls + 1 failure and no practice write blocks once.
+            run_hook({"session_id": "cc_debug", "hook_event_name": "UserPromptSubmit",
+                      "transcript_path": "/tmp/.claude/s.jsonl", "prompt": "排查打包失败"})
+            run_hook({"session_id": "cc_debug", "hook_event_name": "PostToolUse", "tool_name": "Read",
+                      "tool_response": {"output": "error failed exception"}})
+            run_hook({"session_id": "cc_debug", "hook_event_name": "PostToolUse", "tool_name": "Bash",
+                      "tool_response": {"exit_code": 1, "output": "pytest failed"}})
+            run_hook({"session_id": "cc_debug", "hook_event_name": "PostToolUse", "tool_name": "Bash",
+                      "tool_response": {"exit_code": 0, "output": "ok"}})
+            # Failed practice call (Invalid params) must NOT suppress the Stop reminder.
+            run_hook({"session_id": "cc_debug", "hook_event_name": "PostToolUse",
+                      "tool_name": "mcp__everos__memory_record_practice",
+                      "tool_response": {"output": "Invalid params: arguments.steps 做法轨迹至少需要 3 个真实步骤"}})
+
+            first = json.loads(run_hook({"session_id": "cc_debug", "hook_event_name": "Stop",
+                                         "transcript_path": "/tmp/.claude/s.jsonl"}))
+            self.assertEqual(first["decision"], "block")
+            self.assertIn("【EverOS 做法沉淀提醒】", first["reason"])
+            self.assertIn("3 次调用、1 次异常", first["reason"])
+            popen_mock.assert_not_called()
+
+            # Second Stop with stop_hook_active=True finishes cleanly and spawns background worker.
+            second = run_hook({"session_id": "cc_debug", "hook_event_name": "Stop",
+                               "transcript_path": "/tmp/.claude/s.jsonl", "stop_hook_active": True})
+            self.assertEqual(second, "")
+            self.assertEqual(popen_mock.call_count, 1)
+
+            # 2) CLI everos-mcp memory_record_practice call suppresses the Stop reminder.
+            run_hook({"session_id": "cc_cli", "hook_event_name": "UserPromptSubmit",
+                      "transcript_path": "/tmp/.codex/s.jsonl", "prompt": "调试脚本"})
+            for idx in range(3):
+                run_hook({"session_id": "cc_cli", "hook_event_name": "PostToolUse", "tool_name": "Bash",
+                          "tool_input": {"command": f"step{idx}"}, "tool_response": {"exit_code": 1, "output": "err"}})
+            run_hook({"session_id": "cc_cli", "hook_event_name": "PostToolUse", "tool_name": "Bash",
+                      "tool_input": {"command": "everos-mcp memory_record_practice @/tmp/args.json"},
+                      "tool_response": {"exit_code": 0, "output": "已写入 agent_20261229_cli"}})
+            self.assertEqual(run_hook({"session_id": "cc_cli", "hook_event_name": "Stop",
+                                       "transcript_path": "/tmp/.codex/s.jsonl"}), "")
+
+            # 3) Subagent stops and Kimi stops never emit block decisions.
+            run_hook({"session_id": "cc_sub", "hook_event_name": "UserPromptSubmit", "prompt": "主任务"})
+            for idx in range(3):
+                run_hook({"session_id": "cc_sub", "hook_event_name": "PostToolUse", "tool_name": "Bash",
+                          "tool_response": {"exit_code": 1, "output": "err"}})
+            for sub_extra in ({"parent_session_id": "main_session"},
+                              {"agent_transcript_path": "/tmp/sub.jsonl"},
+                              {"hook_event_name": "SubagentStop"}):
+                self.assertEqual(run_hook({"session_id": "cc_sub", "hook_event_name": "Stop", **sub_extra}), "")
+            with patch.object(hook, "HOST_OVERRIDE", "kimi"):
+                self.assertEqual(run_hook({"session_id": "cc_sub", "hook_event_name": "Stop",
+                                           "client_type": "kimi"}), "")
+            # EverOS call_mcp_tool is ignored by tool_reminder too.
+            self.assertEqual(recall.tool_reminder({
+                "session_id": "cc_sub", "hook_event_name": "PostToolUse",
+                "tool_name": "call_mcp_tool",
+                "tool_input": {"ServerName": "everos", "ToolName": "memory_search"},
+                "tool_response": {"result": "error message from old memory"},
+            }), "")

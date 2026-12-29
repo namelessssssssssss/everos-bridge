@@ -49,6 +49,7 @@ Replace the placeholders locally. Use unquoted values in `config.env` for compat
 | `EVEROS_PROMPT_METHOD` | `context` | Default prompt-hook retrieval method for every turn: `context` (default), `agentic`, or `hybrid` (compatible with legacy `EVEROS_PROMPT_FIRST_METHOD`; overridden to `agentic` when `EVEROS_PROMPT_CONTEXT=0`) |
 | `EVEROS_CASE_WAIT` | `30` | Maximum practice-case readback wait, in seconds; from 0.10.0, polling runs only if the v2 add reports `extracted`; `0` disables it |
 | `EVEROS_INJECT` | Enabled | Set to `0` to disable automatic injection |
+| `EVEROS_PRACTICE_REMINDER` | Enabled | Set to `0` (`false` / `off` / `no`) to disable the bounded local `Stop` reminder when a multi-step tool turn with failures/retries missed `memory_record_practice` (0.10.10+; zero network) |
 | `EVEROS_PROFILE_CHARS` | `2500` | Character cap for automatic SessionStart profile injection (0.10.6+, truncated on complete line boundaries) |
 | `EVEROS_PROFILE_EXCLUDE_CATEGORIES` | `兴趣爱好,hobbies,interests` | Comma-separated profile categories omitted during automatic SessionStart injection (0.10.6+); set `none` to disable; `memory_profile` always returns raw editable items |
 | `EVEROS_PROFILE_INCLUDE_TRAITS` | `0` | Set to `1` to include LLM-inferred `implicit_traits` in automatic SessionStart injection (0.10.6+); `memory_profile` always includes them |

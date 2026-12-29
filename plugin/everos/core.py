@@ -8,6 +8,7 @@
   EVEROS_API_BASE       默认 https://api.evermind.ai（兼容旧名 EVEROS_BASE_URL）
   EVEROS_OWNER_ALIASES  botmux <sender> 邮箱前缀命中即视为 owner，逗号分隔
   EVEROS_INJECT=0       关闭读侧注入；EVEROS_WRITE=0 关闭写侧（等价于 EVEROS_WRITE_MODE=off）
+  EVEROS_PRACTICE_REMINDER=0 关闭本机 Stop 漏写做法提醒（默认开启；仅在多步工具调用且出现失败/重试时触发）
   EVEROS_WRITE_MODE     写侧模式：eco（默认省额度）| full | curated | off
   EVEROS_DAILY_WRITE_BUDGET 每日自动采集软预算（CST 自然日自动 add 批次数，默认 120；0 关闭上限），超限自动降级 curated
   EVEROS_ECO_ASSISTANT_CHARS eco 模式单条助手回复保留字数上限（首尾保留，默认 1200）
@@ -178,6 +179,7 @@ def cfg() -> dict:
         out = env_values(path.read_text(encoding="utf-8"))
     for k in ("EVEROS_API_KEY", "EVEROS_USER_ID", "EVEROS_API_BASE", "EVEROS_BASE_URL",
               "EVEROS_OWNER_ALIASES", "EVEROS_INJECT", "EVEROS_WRITE", "EVEROS_WRITE_MODE",
+              "EVEROS_PRACTICE_REMINDER",
               "EVEROS_DAILY_WRITE_BUDGET", "EVEROS_ECO_ASSISTANT_CHARS", "EVEROS_ECO_USER_CHARS",
               "EVEROS_API_VERSION", "EVEROS_READ_V1", "EVEROS_AGENT_ID", "EVEROS_MIN_SCORE",
               "EVEROS_RECALL_TIMEOUT", "EVEROS_RECALL_CHARS", "EVEROS_AGENTIC_TIMEOUT",
@@ -323,6 +325,15 @@ def write_mode(config: dict | None = None, *, strict: bool = False) -> str:
 
 def write_policy(config: dict | None = None) -> dict:
     return WRITE_MODES[write_mode(config)]
+
+
+def practice_reminder_enabled(config: dict | None = None) -> bool:
+    """本机 Stop 漏写做法提醒开关：读侧注入与写侧开启且 EVEROS_PRACTICE_REMINDER 未关闭时启用。"""
+    c = cfg() if config is None else config
+    if str(c.get("EVEROS_INJECT", "")).strip() == "0" or write_mode(c) == "off":
+        return False
+    raw = str(c.get("EVEROS_PRACTICE_REMINDER", "")).strip().lower()
+    return raw not in ("0", "false", "off", "no")
 
 
 def auto_capture_enabled(config: dict | None = None) -> bool:
