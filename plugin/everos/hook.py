@@ -34,6 +34,13 @@ import recall  # noqa: E402
 HEADER = "（EverOS 自动注入，仅供参考；与当前对话冲突时以当前为准）"
 # hook 命令里可显式指定宿主（如 EVEROS_HOST=kimi_desktop python3 hook.py），覆盖 client_type 探测
 HOST_OVERRIDE = os.environ.get("EVEROS_HOST", "")
+# 支持在 Stop 阶段给出一次有界续跑提醒的宿主协议映射
+STOP_CONTINUATION_STYLE = {
+    "antigravity": "antigravity_continue",
+    "claude_code": "json_block",
+    "codex": "json_block",
+    "trae": "json_block",
+}
 
 
 def is_kimi_like(payload: dict) -> bool:
@@ -83,7 +90,13 @@ def normalize_antigravity(payload: dict) -> dict:
     if isinstance(data.get("toolCall"), dict):
         tc = data["toolCall"]
         data.setdefault("tool_name", str(tc.get("name") or ""))
-        data.setdefault("tool_input", tc.get("args") if isinstance(tc.get("args"), dict) else {})
+        args_raw = tc.get("args")
+        if isinstance(args_raw, str):
+            try:
+                args_raw = json.loads(args_raw)
+            except ValueError:
+                args_raw = {}
+        data.setdefault("tool_input", args_raw if isinstance(args_raw, dict) else {})
     if ("error" in data or "result" in data) and "tool_response" not in data:
         data["tool_response"] = {"error": data.get("error", ""), "result": data.get("result", "")}
     return data
@@ -99,9 +112,11 @@ def antigravity_checkpoint_step(tpath_str: str, sid: str) -> int:
     return max(steps) if steps else -1
 
 
-def emit_antigravity(event: str, text: str = "") -> None:
+def emit_antigravity(event: str, text: str = "", *, continue_stop: bool = False) -> None:
     if event == "PreToolUse":
         print(json.dumps({"decision": "allow"}, ensure_ascii=False))
+    elif event == "Stop" and continue_stop and text:
+        print(json.dumps({"decision": "continue", "reason": text}, ensure_ascii=False))
     elif event == "SessionStart" and text:
         print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}, ensure_ascii=False))
     elif event in ("PreInvocation", "UserPromptSubmit", "PostInvocation") and text:
@@ -196,6 +211,7 @@ def build_prompt_blocks(sid: str, prompt: str, *, need_profile: bool = False,
     st["identity"] = recall.identity()
     st.setdefault("goal", prompt[:500])
     record_turn_prompt(st, turn_id, prompt)
+    recall.reset_turn_tools(st)
     if st.get("clues_source") == "tool_reminder":
         st.pop("clues", None)
         st.pop("clues_source", None)
@@ -357,6 +373,8 @@ def main() -> int:
         kimi = is_kimi_like(payload)
         if event in ("PreToolUse", "PostToolUse"):
             if c.get("EVEROS_INJECT") != "0":
+                if event == "PostToolUse" and core.practice_reminder_enabled(c):
+                    recall.observe_tool_use(payload)
                 text = recall.tool_reminder(payload)
                 if antigravity:
                     if text:
@@ -428,8 +446,9 @@ def main() -> int:
                         prompt_hash
                         and st.get("last_prompt_hash") == prompt_hash
                         and (
-                            (st.get("ag_turn_open") and inv_num is not None
-                             and (last_inv is None or inv_num > last_inv))
+                            st.get("ag_awaiting_practice_continue")
+                            or (st.get("ag_turn_open") and inv_num is not None
+                                and (last_inv is None or inv_num > last_inv))
                             or (inv_num is not None and inv_num > 1)
                         )
                     )
@@ -439,8 +458,10 @@ def main() -> int:
                         or same_open_turn
                         or (turn_key and st.get("last_turn_key") == turn_key)
                     )
-                    if skip_prompt and same_open_turn and inv_num is not None:
-                        st["last_invocation_num"] = inv_num
+                    if skip_prompt and same_open_turn:
+                        st.pop("ag_awaiting_practice_continue", None)
+                        if inv_num is not None:
+                            st["last_invocation_num"] = inv_num
                 blocks = []
                 if not skip_prompt:
                     _bind_prompt_session(sid0, "antigravity", payload)
@@ -495,10 +516,26 @@ def main() -> int:
             elif event == "UserPromptSubmit":
                 on_prompt(payload, kimi=kimi)
             return 0
+        if event == "Stop" and not core.is_subagent_payload(payload):
+            stop_host = _infer_prompt_host(payload, kimi=kimi, antigravity=antigravity)
+            style = STOP_CONTINUATION_STYLE.get(stop_host)
+            if style and core.practice_reminder_enabled(c):
+                practice_reason = recall.practice_stop_reminder(sid0, payload, antigravity=antigravity)
+                if practice_reason:
+                    if style == "antigravity_continue":
+                        emit_antigravity("Stop", practice_reason, continue_stop=True)
+                    else:
+                        print(json.dumps({"decision": "block", "reason": practice_reason}, ensure_ascii=False))
+                    return 0
+            elif not (antigravity and payload.get("fullyIdle") is False) and recall.state_path(sid0 or "nosession").exists():
+                with recall.locked(sid0 or "nosession") as st:
+                    if st.get("turn_tools") or st.get("ag_awaiting_practice_continue"):
+                        recall.reset_turn_tools(st)
         if antigravity and event == "Stop" and payload.get("fullyIdle") is not False:
             with recall.locked(sid0 or "nosession") as st:
                 st["ag_turn_open"] = False
                 st["last_invocation_num"] = None
+                st.pop("ag_awaiting_practice_continue", None)
         if (event in ("Stop", "SessionEnd", "PreCompact") and core.write_mode(c) != "off"
                 and not core.is_subagent_payload(payload)
                 and not (event == "Stop" and payload.get("fullyIdle") is False)):

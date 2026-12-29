@@ -186,6 +186,7 @@ MCP子进程可能过滤父进程环境，安装器在各客户端支持的env/e
 | `EVEROS_DAILY_WRITE_BUDGET` | 每日自动背景 `add` 软上限（按东八区自然日计批次数），默认 `120`，`0` 不限制；超限仅将当日自动背景采集降级为 `curated`，不影响显式写工具 |
 | `EVEROS_ECO_ASSISTANT_CHARS` / `EVEROS_ECO_USER_CHARS` | `eco` 模式下自动采集单条助手回复 / 用户消息的首尾保留字数上限，默认 `1200` / `4000` |
 | `EVEROS_INJECT=0` / `EVEROS_WRITE=0` | 关闭读侧自动注入 / 所有写侧入库（`EVEROS_WRITE=0` 优先等价于 `EVEROS_WRITE_MODE=off`，包括 MCP、flush、画像编辑、本地记忆同步） |
+| `EVEROS_PRACTICE_REMINDER` | 本机 `Stop` 漏写做法提醒开关（0.10.10+，默认开启；设为 `0`/`false`/`off`/`no` 关闭）。仅当单轮工具调用 ≥3 次且出现实际失败/重试、尚未调用 `memory_record_practice` 时，在支持续跑的宿主上给 Agent 最多一次有界提醒，零网络开销 |
 | `EVEROS_HOST` | hook 命令里显式指定宿主（如 `kimi_desktop`），桌面端 payload 没有 `client_type`，靠它区分 |
 | `EVEROS_KIMI_DESKTOP_HOME` | Kimi Work 桌面端内嵌 home，默认 `~/Library/Application Support/kimi-desktop/daimon-share/daimon/runtime/kimi-code/home` |
 

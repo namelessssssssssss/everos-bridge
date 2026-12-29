@@ -263,3 +263,113 @@ class AntigravityTests(IsolatedCore):
         self.assertEqual(mcp_server.host_label("antigravity-cli"), "antigravity")
         self.assertEqual(mcp_server.host_label("Google Antigravity"), "antigravity")
         self.assertEqual(mcp_server.host_label("agy"), "antigravity")
+
+    def test_stop_practice_reminder_continues_once_and_defers_worker_until_final_stop(self):
+        self.write_transcripts([user_step(0, "排查线上鉴权失败")])
+        with patch.object(core, "search_items", return_value=[]) as search_mock, \
+                patch.object(core, "profile_text", return_value="偏好简洁"), \
+                patch.object(hook.subprocess, "Popen") as popen_mock:
+            self.lifecycle("SessionStart")
+            self.lifecycle(
+                "PreInvocation",
+                invocationNum=0,
+                initialNumSteps=1,
+                lastUserInput="<USER_REQUEST>\n排查线上鉴权失败\n</USER_REQUEST>",
+            )
+            self.assertEqual(search_mock.call_count, 1)
+
+            # read_file returning source code with "error" must NOT count as a tool failure.
+            self.lifecycle(
+                "PostToolUse",
+                toolCall={"name": "read_file", "args": {"Path": "/tmp/auth.py"}},
+                error="",
+                result="def handle_error():\n    raise RuntimeError('failed')",
+            )
+            # Shell command with exit code 0 printing "error" must NOT count as a failure.
+            self.lifecycle(
+                "PostToolUse",
+                toolCall={"name": "run_command", "args": {"CommandLine": "grep -n error auth.py"}},
+                error="",
+                result="Command exited with code 0.\n\nCommand output:\n1: error handler",
+            )
+            # Real failing shell command increments errors to 1.
+            self.lifecycle(
+                "PostToolUse",
+                toolCall={"name": "run_command", "args": {"CommandLine": "pytest tests/test_auth.py"}},
+                error="",
+                result="Command exited with code 1.\n\nCommand output:\nAssertionError: 401 != 200",
+            )
+
+            first_stop = self.lifecycle("Stop", fullyIdle=True, terminationReason="NO_TOOL_CALL", executionNum=1)
+            self.assertEqual(first_stop.get("decision"), "continue")
+            self.assertIn("【EverOS 做法沉淀提醒】", first_stop.get("reason", ""))
+            self.assertIn("3 次调用、1 次异常", first_stop.get("reason", ""))
+            popen_mock.assert_not_called()
+
+            # Resumed PreInvocation (even with invocationNum reset to 0) stays in the same open turn.
+            resumed = self.lifecycle(
+                "PreInvocation",
+                invocationNum=0,
+                initialNumSteps=8,
+                lastUserInput="<USER_REQUEST>\n排查线上鉴权失败\n</USER_REQUEST>",
+            )
+            self.assertEqual(search_mock.call_count, 1)
+            self.assertNotIn("【EverOS 相关记忆】", json.dumps(resumed, ensure_ascii=False))
+
+            # Calling memory_record_practice via Antigravity call_mcp_tool succeeds and does not self-remind.
+            practice_post = self.lifecycle(
+                "PostToolUse",
+                toolCall={
+                    "name": "call_mcp_tool",
+                    "args": {"ServerName": "everos", "ToolName": "memory_record_practice", "Arguments": {}},
+                },
+                error="",
+                result="已写入 agent_20261229_auth: v2 accumulated/deferred",
+            )
+            self.assertEqual(practice_post, {})
+
+            final_stop = self.lifecycle("Stop", fullyIdle=True, terminationReason="NO_TOOL_CALL", executionNum=2)
+            self.assertEqual(final_stop, {})
+            self.assertEqual(popen_mock.call_count, 1)
+
+    def test_stop_practice_reminder_skips_smooth_recorded_disabled_and_aborted_turns(self):
+        self.write_transcripts([user_step(0, "常规改代码")])
+        with patch.object(core, "search_items", return_value=[]), \
+                patch.object(core, "profile_text", return_value=""), \
+                patch.object(hook.subprocess, "Popen") as popen_mock:
+            self.lifecycle("SessionStart")
+            # 1) Smooth turn with 3 calls (read_file with "error" + exit 0 grep + edit) -> never continues.
+            self.lifecycle("PreInvocation", invocationNum=0, lastUserInput="<USER_REQUEST>\n常规改代码\n</USER_REQUEST>")
+            self.lifecycle("PostToolUse", toolCall={"name": "read_file", "args": {"Path": "a.py"}},
+                           error="", result="error failed exception traceback")
+            self.lifecycle("PostToolUse", toolCall={"name": "run_command", "args": {"CommandLine": "git diff"}},
+                           error="", result="Command exited with code 0.\nerror text")
+            self.lifecycle("PostToolUse", toolCall={"name": "edit_file", "args": {"Path": "a.py"}},
+                           error="", result="ok")
+            self.assertEqual(self.lifecycle("Stop", fullyIdle=True, terminationReason="NO_TOOL_CALL", executionNum=1), {})
+            self.assertEqual(popen_mock.call_count, 1)
+
+            # 2) Debugging turn that ALREADY called memory_record_practice -> never continues.
+            self.lifecycle("PreInvocation", invocationNum=0, lastUserInput="<USER_REQUEST>\n排障已记做法\n</USER_REQUEST>")
+            for idx in range(3):
+                self.lifecycle("PostToolUse", toolCall={"name": "run_command", "args": {"CommandLine": f"cmd{idx}"}},
+                               error="", result="Command exited with code 1.\nfailed")
+            self.lifecycle("PostToolUse",
+                           toolCall={"name": "call_mcp_tool", "args": {"ServerName": "everos", "ToolName": "memory_record_practice"}},
+                           error="", result="已写入 agent_20261229_fix: v2 accumulated/deferred")
+            self.assertEqual(self.lifecycle("Stop", fullyIdle=True, terminationReason="NO_TOOL_CALL", executionNum=1), {})
+
+            # 3) Non-normal terminationReason / fullyIdle=False / EVEROS_PRACTICE_REMINDER=0 never continues.
+            self.lifecycle("PreInvocation", invocationNum=0, lastUserInput="<USER_REQUEST>\n中断排查\n</USER_REQUEST>")
+            for idx in range(3):
+                self.lifecycle("PostToolUse", toolCall={"name": "run_command", "args": {"CommandLine": f"fail{idx}"}},
+                               error="", result="Command exited with code 1.")
+            self.assertEqual(self.lifecycle("Stop", fullyIdle=False, terminationReason="NO_TOOL_CALL", executionNum=1), {})
+            self.assertEqual(self.lifecycle("Stop", fullyIdle=True, terminationReason="USER_CANCELLED", executionNum=1), {})
+
+            self.lifecycle("PreInvocation", invocationNum=0, lastUserInput="<USER_REQUEST>\n关闭提醒开关\n</USER_REQUEST>")
+            for idx in range(3):
+                self.lifecycle("PostToolUse", toolCall={"name": "run_command", "args": {"CommandLine": f"off{idx}"}},
+                               error="", result="Command exited with code 1.")
+            with patch.dict(os.environ, {"EVEROS_PRACTICE_REMINDER": "0"}):
+                self.assertEqual(self.lifecycle("Stop", fullyIdle=True, terminationReason="NO_TOOL_CALL", executionNum=1), {})

@@ -49,6 +49,7 @@ EVEROS_API_VERSION=v2
 | `EVEROS_PROMPT_METHOD` | `context` | 提示词 hook 每轮默认检索方法：`context`（默认）、`agentic` 或 `hybrid`（兼容旧名 `EVEROS_PROMPT_FIRST_METHOD`；`EVEROS_PROMPT_CONTEXT=0` 时覆盖为 `agentic`） |
 | `EVEROS_CASE_WAIT` | `30` | 做法 case 回读的最长等待秒数；从 0.10.0 起，只有 v2 add 返回 `extracted` 才轮询；`0` 关闭回读 |
 | `EVEROS_INJECT` | 开启 | 设置为 `0`，关闭自动注入 |
+| `EVEROS_PRACTICE_REMINDER` | 开启 | 设为 `0`（或 `false` / `off` / `no`）时，关闭本机 `Stop` 漏写做法提醒（0.10.10+，零网络；默认仅在单轮工具调用 ≥3 次且出现失败/重试且未调用 `memory_record_practice` 时最多提醒一次） |
 | `EVEROS_PROFILE_CHARS` | `2500` | SessionStart 自动注入画像的字数上限（0.10.6+，按完整行截断） |
 | `EVEROS_PROFILE_EXCLUDE_CATEGORIES` | `兴趣爱好,hobbies,interests` | SessionStart 自动注入时过滤的画像分类，逗号分隔（0.10.6+）；设为 `none` 关闭过滤；`memory_profile` 查看始终保留全部可编辑原始条目 |
 | `EVEROS_PROFILE_INCLUDE_TRAITS` | `0` | 设为 `1` 时在 SessionStart 自动注入中包含推断特质 `implicit_traits`（0.10.6+）；`memory_profile` 始终保留 |

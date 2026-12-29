@@ -43,6 +43,23 @@ POLICY = (
 )
 
 
+PRACTICE_REMINDER_MIN_CALLS = 3
+PRACTICE_REMINDER_MIN_ERRORS = 1
+EMPTY_TURN_TOOLS = {"calls": 0, "errors": 0, "practice_recorded": False, "practice_reminded": False}
+_READ_ONLY_TOOLS = frozenset({
+    "read_file", "read", "grep", "glob", "ls", "find_by_name", "grep_search",
+    "list_dir", "view_file", "view_file_outline", "view_code_item",
+})
+_EXIT_CODE_RE = re.compile(
+    r"(?i)(?:command exited with code|exit(?:ed)? with (?:status|code)|exit status|return ?code[:=]?)\s+(-?\d+)"
+)
+_TOOL_FAILURE_RE = re.compile(
+    r"(?im)(?:traceback \(most recent call last\)|encountered error|"
+    r"\b(?:error|failed|exception)\b[:：]|\bfailed\s*\(|^\s*fail:|"
+    r"command not found|no such file or directory|permission denied|connection refused)"
+)
+
+
 def digest(value) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
@@ -161,10 +178,16 @@ def context_text(state: dict) -> str:
     return " ".join(str(state.get(k) or "")[:n] for k, n in (("clues", 250), ("stage", 30), ("goal", 200))).strip()
 
 
+def reset_turn_tools(state: dict) -> None:
+    state["turn_tools"] = dict(EMPTY_TURN_TOOLS)
+    state.pop("ag_awaiting_practice_continue", None)
+
+
 def reset_context(state: dict) -> None:
     state.update(ids=[], coverage={}, generation=int(state.get("generation", 0)) + 1,
                  needs_profile=True, reminder_keys=[], usage_guide_revision=None,
                  ag_turn_open=False, last_invocation_num=None)
+    reset_turn_tools(state)
 
 
 def update_context(sid: str, goal: str = "", stage: str = "", clues: str = "") -> str:
@@ -210,13 +233,133 @@ def _response_text(value) -> str:
     return str(value)
 
 
+def _tool_input(payload: dict) -> dict:
+    raw = payload.get("tool_input")
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            return {}
+    return {}
+
+
+def _is_everos_tool(name: str, tool_input: dict) -> bool:
+    low = name.lower()
+    if "memory_" in low or "everos" in low:
+        return True
+    return low == "call_mcp_tool" and "everos" in str(tool_input.get("ServerName") or "").lower()
+
+
+def _is_practice_tool(name: str, tool_input: dict) -> bool:
+    low = name.lower()
+    if "memory_record_practice" in low:
+        return True
+    if low == "call_mcp_tool" and "memory_record_practice" in str(tool_input.get("ToolName") or "").lower():
+        return True
+    cmd = " ".join(str(tool_input.get(key) or "") for key in ("CommandLine", "command", "cmd"))
+    return bool(re.search(r"\beveros-mcp\b.*\bmemory_record_practice\b", cmd))
+
+
+def _is_tool_failure(name: str, tool_response: object) -> bool:
+    """High-precision failure check for turn-level troubleshooting detection; avoids read_file/grep noise."""
+    if isinstance(tool_response, dict):
+        if tool_response.get("is_error") is True:
+            return True
+        if str(tool_response.get("error") or "").strip():
+            return True
+        for key in ("exit_code", "returncode", "exitCode"):
+            code = tool_response.get(key)
+            if type(code) is int:
+                return code != 0
+    text = _response_text(tool_response)
+    if not text:
+        return False
+    if name.lower() in _READ_ONLY_TOOLS:
+        return bool(re.search(r"(?i)^\s*encountered error\b", text))
+    exit_match = _EXIT_CODE_RE.search(text)
+    if exit_match:
+        return int(exit_match.group(1)) != 0
+    return bool(_TOOL_FAILURE_RE.search(text))
+
+
+def observe_tool_use(payload: dict) -> None:
+    """Track per-turn tool count, failures, and memory_record_practice calls locally (zero network)."""
+    if payload.get("hook_event_name") != "PostToolUse" or core.is_subagent_payload(payload):
+        return
+    name = str(payload.get("tool_name") or "")
+    tool_input = _tool_input(payload)
+    tool_response = payload.get("tool_response")
+    is_practice = _is_practice_tool(name, tool_input)
+    is_everos = _is_everos_tool(name, tool_input)
+    failed = _is_tool_failure(name, tool_response)
+    sid = str(payload.get("session_id") or "nosession")
+    with locked(sid) as state:
+        tt = dict(EMPTY_TURN_TOOLS, **(state.get("turn_tools") or {}))
+        if is_practice:
+            if not failed and "invalid params" not in _response_text(tool_response).lower():
+                tt["practice_recorded"] = True
+        elif not is_everos:
+            tt["calls"] = int(tt.get("calls") or 0) + 1
+            if failed:
+                tt["errors"] = int(tt.get("errors") or 0) + 1
+        state["turn_tools"] = tt
+
+
+def practice_stop_reminder(sid: str, payload: dict, *, antigravity: bool = False) -> str:
+    """Bounded once-per-turn Stop reminder when a troubleshooting-like turn missed memory_record_practice."""
+    key = sid or "nosession"
+    if not state_path(key).exists():
+        return ""
+    if antigravity and payload.get("fullyIdle") is False:
+        return ""
+    with locked(key) as state:
+        if antigravity:
+            term = payload.get("terminationReason")
+            if term not in (None, "", "NO_TOOL_CALL") or bool(payload.get("error")):
+                reset_turn_tools(state)
+                return ""
+            exec_num = payload.get("executionNum")
+            already_continued = bool(payload.get("stop_hook_active")) or (type(exec_num) is int and exec_num > 1)
+        else:
+            already_continued = bool(payload.get("stop_hook_active"))
+        tt = dict(EMPTY_TURN_TOOLS, **(state.get("turn_tools") or {}))
+        calls = int(tt.get("calls") or 0)
+        errors = int(tt.get("errors") or 0)
+        should_remind = (
+            not already_continued
+            and not tt.get("practice_recorded")
+            and not tt.get("practice_reminded")
+            and calls >= PRACTICE_REMINDER_MIN_CALLS
+            and errors >= PRACTICE_REMINDER_MIN_ERRORS
+        )
+        if should_remind:
+            tt["practice_reminded"] = True
+            state["turn_tools"] = tt
+            if antigravity:
+                state["ag_turn_open"] = True
+                state["ag_awaiting_practice_continue"] = True
+            return (
+                f"【EverOS 做法沉淀提醒】本轮包含多次工具调用并出现过失败或重试"
+                f"（{calls} 次调用、{errors} 次异常），尚未调用 memory_record_practice。"
+                "若本轮形成了可复用的排障或工具调试闭环（含试错、意外发现、非显然诊断或用户纠正，至少 3 个真实步骤），"
+                "请补充调用 memory_record_practice 后再结束；若仅是常规操作或无需沉淀，请直接结束。"
+            )
+        reset_turn_tools(state)
+        return ""
+
+
 def tool_reminder(payload: dict) -> str:
     """Cheap local prompts, once per new action/error. No network and no permission decision."""
     name = str(payload.get("tool_name") or "")
-    if "memory_" in name or "everos" in name:
+    tool_input = _tool_input(payload)
+    if _is_everos_tool(name, tool_input):
         return ""
     event = payload.get("hook_event_name")
-    raw = json.dumps(payload.get("tool_input") or {}, ensure_ascii=False)
+    raw = json.dumps(tool_input, ensure_ascii=False)
     response = _response_text(payload.get("tool_response"))
     if event == "PostToolUse":
         match = re.search(r'(?i)\b(error|failed|exception|traceback)\b|失败|异常', response)
